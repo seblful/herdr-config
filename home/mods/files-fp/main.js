@@ -526,9 +526,12 @@ export default class Files extends View {
         // fp: a new file (the box under the header)
         .when(!this.file && Boolean(this.root), el => el.child(div().id("files-new").p(4).rounded(5).cursor_pointer().hover(s => s.bg(t.hover)).tooltip("New file")
           .on_click((_e, cx) => this.creating ? this.cancelNew(cx) : this.startNew("", cx)).child(svg("mods/files-fp/file-plus.svg").size(14).text_color(this.creating ? t.accent : t.muted))))
-        // fp: close every open folder
-        .when(!this.file && this.folders.size > 0, el => el.child(div().id("files-collapse").p(4).rounded(5).cursor_pointer().hover(s => s.bg(t.hover)).tooltip("Collapse all folders")
-          .on_click((_e, cx) => this.collapse(cx)).child(svg("mods/files-fp/collapse.svg").size(14).text_color(t.muted))))
+        // fp: close every open folder; always there (dimmed with none open) so the buttons never move. A divider keeps
+        // the tree's buttons apart from the system file manager's.
+        .when(!this.file && Boolean(this.root), el => el.child(div().id("files-collapse").p(4).rounded(5).tooltip("Collapse all folders")
+          .when(this.folders.size > 0, el => el.cursor_pointer().hover(s => s.bg(t.hover)).on_click((_e, cx) => this.collapse(cx)))
+          .child(svg("mods/files-fp/collapse.svg").size(14).text_color(this.folders.size > 0 ? t.muted : t.dim).when(!this.folders.size, el => el.opacity(0.5))))
+          .when(!this.on, el => el.child(div().w(1).h(16).flex_none().bg(t.border))))
         // fp: the shown file (selected) or the folder in the system file manager
         .when(Boolean(this.root) && !this.on, el => el.child(div().id("files-reveal").p(4).rounded(5).cursor_pointer().hover(s => s.bg(t.hover))
           .on_click(() => this.reveal(this.file ?? "", !this.file)).child(svg("mods/files-fp/folder.svg").size(14).text_color(t.muted)))))
