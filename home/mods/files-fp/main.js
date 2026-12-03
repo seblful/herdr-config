@@ -1,6 +1,6 @@
 // A lazy file browser for the focused pane's folder, with bounded previews; fp: local text files are editable.
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState, TextView } from "gpui-base";
+import { v_flex, h_flex, Editor, EditorState, TextView, Input, InputState } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, openOverlay, nextCommand, appHome } from "herdr";
 // fp additions (copied from mods/file-preview; they share its .pele renderer and .cache)
 import { segment } from "./markdown.js";
@@ -26,6 +26,8 @@ const lf = (s) => s?.replace(/\r\n/g, "\n");   // fp: the editor may not keep CR
 const draftKey = (abs, on) => (on ? `${on}:${abs}` : abs);
 // fp: a folder takes its most urgent change: conflict > deleted > modified > added.
 const RANK = { A: 1, M: 2, D: 3, U: 4 };
+// fp: $1 a new file: makes its folders; set -C never replaces a file, even one made since the check.
+const NEW_FILE = '[ -e "$1" ] && exit 3; mkdir -p -- "$(dirname -- "$1")" && set -C && : > "$1"';
 const markColor = (mark, t) => (mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked);
 
 async function directory(path, on) {
@@ -59,10 +61,16 @@ export default class Files extends View {
     this.drafts = new Map(); this.edit = null;   // fp: unsaved text by draftKey; the open file's edit state
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {}; this.dirMarks = {};
     this.mermaid = new Mermaid(); this.mermaid.prune();   // fp
+    // fp: the new-file box; creating is { error, busy } while it's open.
+    this.creating = null;
+    this.nameInput = InputState.new({ placeholder: "File name, e.g. notes.md or docs/notes.md" });
+    this.nameInput.on("submit", (_e, cx) => this.create(this.nameInput.value(), cx));
+    this.nameInput.on("change", (_e, cx) => { if (this.creating?.error) { this.creating.error = null; cx.notify(); } });
     this.refresh(cx);
     cx.timer.every(10000, cx => this.refresh(cx));
-    // fp: "files-fp.open:<path from the root>" (keys.json or herdr-app do), for keys and tests.
-    cx.spawn(async cx => { for (;;) { const c = await nextCommand(); if (c?.startsWith("open:")) { this.show(c.slice(5), cx); cx.notify(); } else if (c?.startsWith("reveal:")) this.reveal(c.slice(7), c.endsWith("/")); else if (c === "save") this.save(cx); else if (c === "collapse") this.collapse(cx); } });
+    // fp: "files-fp.open:<path from the root>" (keys.json or herdr-app do), for keys and tests; "new" opens or closes
+    // the new-file box (as its button does), "new:<path from the root>" makes that file.
+    cx.spawn(async cx => { for (;;) { const c = await nextCommand(); if (c?.startsWith("open:")) { this.show(c.slice(5), cx); cx.notify(); } else if (c?.startsWith("reveal:")) this.reveal(c.slice(7), c.endsWith("/")); else if (c === "save") this.save(cx); else if (c === "collapse") this.collapse(cx); else if (c === "new") this.creating ? this.cancelNew(cx) : this.startNew("", cx); else if (c?.startsWith("new:")) this.create(c.slice(4), cx); } });
   }
 
   watch(root, cx) {
@@ -94,7 +102,7 @@ export default class Files extends View {
       if (this.context) this.saved.set(this.context.key, { folders: this.folders, file: this.file });
       const saved = this.saved.get(next);
       this.context = { key: next, cwd, on }; this.root = cwd; this.on = on; this.entries = new Map(); this.folders = new Set(saved?.folders);
-      this.pending = new Set(); this.marks = {}; this.dirMarks = {}; this.show(null); this.watched = null; this.error = null; this.limited = false;
+      this.pending = new Set(); this.marks = {}; this.dirMarks = {}; this.show(null); this.watched = null; this.error = null; this.limited = false; this.creating = null;
       this.loading = null;
       if (saved?.file) this.show(saved.file, cx);
     }
@@ -163,6 +171,71 @@ export default class Files extends View {
     cx.notify();
   }
 
+  /** fp: open the new-file box, set to make the file in folder (from the root; "" = the root). */
+  startNew(folder, cx) {
+    this.creating = { error: null, busy: false };
+    this.nameInput.set_value(folder ? `${folder}/` : "");
+    this.nameInput.focus();
+    cx.notify();
+  }
+
+  /** fp: the new-file box goes into folder, keeping the name typed so far. */
+  into(folder) {
+    const typed = this.nameInput.value(), name = typed.slice(typed.replace(/\\/g, "/").lastIndexOf("/") + 1);
+    this.nameInput.set_value(`${folder}/${name}`);
+    this.nameInput.focus();
+  }
+
+  cancelNew(cx) {
+    this.creating = null; this.nameInput.set_value("");
+    cx.notify();
+  }
+
+  /** fp: make an empty file at name (a path from the root; missing folders are made), then open it to type in. Never replaces a file. */
+  create(name, cx) {
+    const typed = name.trim().replace(/\\/g, "/"), parts = typed.split("/").filter(p => p && p !== ".");
+    const error = !parts.length ? "Type a file name"
+      : typed.endsWith("/") ? "Type a file name after the folder"
+      : typed.startsWith("/") || /^[a-zA-Z]:/.test(typed) || parts.includes("..") ? "Use a path inside this folder" : null;
+    this.creating ??= { error: null, busy: false };
+    if (error) { this.creating.error = error; cx.notify(); return; }
+    if (this.creating.busy) return;
+    this.creating.busy = true; this.creating.error = null;
+    const path = parts.join("/"), context = this.context, root = this.root, on = this.on, abs = `${root}/${path}`;
+    cx.spawn(async cx => {
+      try {
+        // sh, here too: the mod's fs may not make folders outside its own. Git's sh takes C:/x, not C:\x.
+        const r = await exec(sh(on), ["-c", NEW_FILE, "files", on ? abs : abs.replace(/\\/g, "/")], { on });
+        if (r.code === 3) throw new Error(`${path} already exists`);
+        if (r.code !== 0) throw new Error(r.stderr.trim() || "Cannot create this file");
+        if (!this.current(context)) return;
+        this.creating = null; this.nameInput.set_value("");
+        const folders = parts.slice(0, -1).map((_p, i) => parts.slice(0, i + 1).join("/"));
+        for (const folder of folders) this.folders.add(folder);
+        this.show(path, cx);
+        for (const folder of ["", ...folders]) await this.loadFolder(folder, context);   // the tree has it on the way back
+      } catch (e) {
+        if (this.current(context) && this.creating) this.creating = { error: String(e?.message ?? e), busy: false };
+      } finally { cx.notify(); }
+    });
+    cx.notify();
+  }
+
+  /** fp: the new-file box under the header. */
+  newBox(t) {
+    const c = this.creating, where = this.root?.split(/[\\/]/).pop() ?? "";
+    const button = (id, label, onClick, strong) => div().id(id).px(8).h(26).flex().flex_none().items_center().rounded(6).text_size(12).cursor_pointer()
+      .bg(strong ? t.accent : t.chrome).text_color(strong ? t.background : t.foreground).hover(s => s.opacity(0.85)).on_click(onClick).child(label);
+    return v_flex().flex_none().px(10).py(8).gap(5).border_b(1).border_color(t.border)
+      .child(h_flex().gap(6).items_center()
+        .child(div().id("files-new-name").flex_1().min_w(0).h(28).px(8).flex().items_center().rounded(7).border_1().border_color(c.error ? t.blocked : t.accent).cursor_text()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.nameInput).h_full().text_size(12).text_color(t.foreground)))
+        .child(button("files-new-create", c.busy ? "Creating…" : "Create", (_e, cx) => this.create(this.nameInput.value(), cx), true))
+        .child(button("files-new-cancel", "Cancel", (_e, cx) => this.cancelNew(cx))))
+      .child(div().text_size(11).text_color(c.error ? t.blocked : t.dim)
+        .child(c.error ?? `In ${where}. Click a folder below to put it there; Enter creates it, Esc cancels.`));
+  }
+
   show(path, cx) {
     this.stash();   // fp: unsaved edits wait in drafts
     this.code?.release(); this.code = null; this.file = path; this.fileError = null; this.doc = null; this.edit = null;
@@ -184,10 +257,11 @@ export default class Files extends View {
         const abs = `${root}/${path}`, id = draftKey(abs, on), draft = this.drafts.get(id), md = isMarkdown(path);
         const ed = this.edit = { abs, on, id, base: draft?.base ?? text, eol: text.includes("\r\n") ? "\r\n" : "\n", editable: text.length <= EDIT_MAX,
           readonly: text.length > EDIT_MAX ? "Too long to edit here" : null,
-          dirty: Boolean(draft), md, mode: md && !draft ? "preview" : "edit", source: draft?.text ?? text, note: null, conflict: false, saving: false };
+          dirty: Boolean(draft), md, mode: md && !draft && text ? "preview" : "edit", source: draft?.text ?? text, note: null, conflict: false, saving: false };
         if (draft && !ed.editable) { this.drafts.delete(id); ed.dirty = false; ed.source = text; ed.base = text; }
-        if (md) { this.doc = this.markdown(ed.source, cx); if (ed.mode === "edit") this.code = this.editor(ed, ed.source); return; }
-        this.code = this.editor(ed, text.length > EDIT_MAX ? text.slice(0, EDIT_MAX) + "\n… (file truncated)" : ed.source);
+        if (md) { this.doc = this.markdown(ed.source, cx); if (ed.mode === "edit") this.code = this.editor(ed, ed.source); }
+        else this.code = this.editor(ed, text.length > EDIT_MAX ? text.slice(0, EDIT_MAX) + "\n… (file truncated)" : ed.source);
+        if (!text) this.code?.focus();   // fp: an empty file (a new one) opens to type in
       } catch { if (this.file === path && this.current(context)) this.fileError = "Cannot preview this file (binary, too large, or unreadable)"; }
       finally { cx.notify(); }
     });
@@ -199,7 +273,7 @@ export default class Files extends View {
       if (out.length >= TOTAL) break;
       const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = (entry.dir ? this.dirMarks : this.marks)[path];
       out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
-        .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))
+        .on_click((_e, cx) => { if (!entry.dir) return this.show(path, cx); this.toggle(path, cx); if (this.creating) this.into(path); })   // fp: the new-file box goes there
         .when(!entry.dir && this.drafts.has(draftKey(`${this.root}/${path}`, this.on)), el => el.tooltip("Unsaved changes"))
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.reveal(path, entry.dir); })   // fp: in the system file manager
         .child(entry.dir ? svg(`mods/files-fp/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
@@ -439,6 +513,7 @@ export default class Files extends View {
     const notice = this.file ? this.editNotice(t) : null;
     return v_flex().id("files").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
       .on_key_down((e, cx) => {   // fp: save from the editor (cmd is ctrl outside macOS)
+        if (e.key === "escape" && this.creating) { this.cancelNew(cx); cx.stop_propagation(); return; }   // fp: close the new-file box
         if (e.keystroke !== "cmd-s" && e.keystroke !== "ctrl-s") return;
         this.save(cx); cx.stop_propagation();
       })
@@ -448,12 +523,16 @@ export default class Files extends View {
         .child(div().flex_1().min_w(0).truncate().text_right().text_size(12).text_color(t.dim).child((this.edit?.dirty || this.edit?.md ? this.file?.split("/").pop() : this.file) ?? this.root?.split(/[\\/]/).pop() ?? ""))   // fp: room for the edit buttons
         .when(Boolean(this.edit?.dirty), el => el.child(div().flex_none().text_size(11).text_color(t.blocked).child("●")))   // fp: unsaved
         .children(this.file ? this.editBar(t) : [])
+        // fp: a new file (the box under the header)
+        .when(!this.file && Boolean(this.root), el => el.child(div().id("files-new").p(4).rounded(5).cursor_pointer().hover(s => s.bg(t.hover)).tooltip("New file")
+          .on_click((_e, cx) => this.creating ? this.cancelNew(cx) : this.startNew("", cx)).child(svg("mods/files-fp/file-plus.svg").size(14).text_color(this.creating ? t.accent : t.muted))))
         // fp: close every open folder
         .when(!this.file && this.folders.size > 0, el => el.child(div().id("files-collapse").p(4).rounded(5).cursor_pointer().hover(s => s.bg(t.hover)).tooltip("Collapse all folders")
           .on_click((_e, cx) => this.collapse(cx)).child(svg("mods/files-fp/collapse.svg").size(14).text_color(t.muted))))
         // fp: the shown file (selected) or the folder in the system file manager
         .when(Boolean(this.root) && !this.on, el => el.child(div().id("files-reveal").p(4).rounded(5).cursor_pointer().hover(s => s.bg(t.hover))
           .on_click(() => this.reveal(this.file ?? "", !this.file)).child(svg("mods/files-fp/folder.svg").size(14).text_color(t.muted)))))
+      .when(!this.file && Boolean(this.creating), el => el.child(this.newBox(t)))
       .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))
