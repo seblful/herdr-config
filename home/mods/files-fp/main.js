@@ -62,7 +62,7 @@ export default class Files extends View {
     this.refresh(cx);
     cx.timer.every(10000, cx => this.refresh(cx));
     // fp: "files-fp.open:<path from the root>" (keys.json or herdr-app do), for keys and tests.
-    cx.spawn(async cx => { for (;;) { const c = await nextCommand(); if (c?.startsWith("open:")) { this.show(c.slice(5), cx); cx.notify(); } else if (c?.startsWith("reveal:")) this.reveal(c.slice(7), c.endsWith("/")); else if (c === "save") this.save(cx); } });
+    cx.spawn(async cx => { for (;;) { const c = await nextCommand(); if (c?.startsWith("open:")) { this.show(c.slice(5), cx); cx.notify(); } else if (c?.startsWith("reveal:")) this.reveal(c.slice(7), c.endsWith("/")); else if (c === "save") this.save(cx); else if (c === "collapse") this.collapse(cx); } });
   }
 
   watch(root, cx) {
@@ -153,6 +153,13 @@ export default class Files extends View {
         });
       }
     }
+    cx.notify();
+  }
+
+  /** fp: close every open folder (the header's collapse button). */
+  collapse(cx) {
+    const top = this.entries.get("");
+    this.folders.clear(); this.entries = new Map(top ? [["", top]] : []);
     cx.notify();
   }
 
@@ -441,6 +448,9 @@ export default class Files extends View {
         .child(div().flex_1().min_w(0).truncate().text_right().text_size(12).text_color(t.dim).child((this.edit?.dirty || this.edit?.md ? this.file?.split("/").pop() : this.file) ?? this.root?.split(/[\\/]/).pop() ?? ""))   // fp: room for the edit buttons
         .when(Boolean(this.edit?.dirty), el => el.child(div().flex_none().text_size(11).text_color(t.blocked).child("●")))   // fp: unsaved
         .children(this.file ? this.editBar(t) : [])
+        // fp: close every open folder
+        .when(!this.file && this.folders.size > 0, el => el.child(div().id("files-collapse").p(4).rounded(5).cursor_pointer().hover(s => s.bg(t.hover)).tooltip("Collapse all folders")
+          .on_click((_e, cx) => this.collapse(cx)).child(svg("mods/files-fp/collapse.svg").size(14).text_color(t.muted))))
         // fp: the shown file (selected) or the folder in the system file manager
         .when(Boolean(this.root) && !this.on, el => el.child(div().id("files-reveal").p(4).rounded(5).cursor_pointer().hover(s => s.bg(t.hover))
           .on_click(() => this.reveal(this.file ?? "", !this.file)).child(svg("mods/files-fp/folder.svg").size(14).text_color(t.muted)))))
