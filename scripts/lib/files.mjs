@@ -1,4 +1,5 @@
 // File-tree helpers: list, compare, copy, back up, delete.
+import { createHash } from "node:crypto";
 import { copyFile as fsCopy, mkdir, readFile, readdir, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { SKIP_NAMES, isText } from "./rules.mjs";
@@ -26,18 +27,16 @@ export async function listEntries(root, dir) {
 }
 
 export const exists = (path) => stat(path).then(() => true, () => false);
-export const mtime = (path) => stat(path).then((s) => s.mtimeMs, () => 0);
 
 async function contents(path, rel) {
   const data = await readFile(path);
   return isText(rel) ? Buffer.from(data.toString("utf8").replace(/\r\n/g, "\n"), "utf8") : data;
 }
 
-/** Same content, ignoring CRLF vs LF in text files. */
-export async function sameFile(a, b, rel) {
-  if (!(await exists(a)) || !(await exists(b))) return false;
-  const [x, y] = await Promise.all([contents(a, rel), contents(b, rel)]);
-  return x.equals(y);
+/** A file's content as a hash, the same for CRLF and LF in text files; null when it's missing. */
+export async function hashFile(path, rel) {
+  if (!(await exists(path))) return null;
+  return createHash("sha256").update(await contents(path, rel)).digest("hex").slice(0, 16);
 }
 
 /** Copy a file, creating folders; text files are written with LF endings. */

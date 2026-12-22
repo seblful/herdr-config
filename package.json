@@ -12,6 +12,7 @@
     "capture": "node scripts/herdr.mjs capture",
     "add": "node scripts/herdr.mjs add",
     "check": "node scripts/herdr.mjs check",
-    "test": "node --test test/"
+    "reviewed": "node scripts/herdr.mjs reviewed",
+    "test": "node --test \"test/*.test.mjs\""
   }
 }

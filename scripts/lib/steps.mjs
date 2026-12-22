@@ -44,6 +44,12 @@ export async function installPackages(home, folders, changedRels, { dryRun = fal
   return lines;
 }
 
+/** The installed Herdr's version, or null when herdr-app isn't on the PATH. */
+export function herdrVersion() {
+  const r = run("herdr-app", ["--version"]);
+  return r.ok ? r.out.match(/\d+(\.\d+)+/)?.[0] ?? null : null;
+}
+
 /** herdr-app check for each mod unit. Returns { lines, failed }. */
 export function checkMods(home, units) {
   const lines = [];

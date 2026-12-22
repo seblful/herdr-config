@@ -1,6 +1,9 @@
 # Backups that deploy, capture and add keep of files they replace
 .backups/
 
+# What the repo and this machine's Herdr home held when they last matched
+.sync.json
+
 # Written by Herdr or npm inside mod folders; never tracked
 node_modules/
 .cache/

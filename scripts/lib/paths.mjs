@@ -16,3 +16,9 @@ export const HERDR_HOME = process.env.HERDR_APP_HOME
 
 /** Files that deploy or capture replace or delete are kept here first (git-ignored). */
 export const BACKUPS = join(REPO, ".backups");
+
+/** What every file held when the repo and a Herdr home last matched: per machine (git-ignored). */
+export const STATE = join(REPO, ".sync.json");
+
+/** Which version of Herdr's own files each clone was last compared with (tracked). */
+export const FORKS = join(REPO, "forks.json");

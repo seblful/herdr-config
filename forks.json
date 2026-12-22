@@ -1,0 +1,39 @@
+{
+  "layouts/main-fp.json": {
+    "version": "0.1.21",
+    "files": {
+      "json": "cfaa788593052097",
+      "json_ordered": "eb8e7739ee4aa779"
+    }
+  },
+  "mods/changes-fp": {
+    "version": "0.1.21",
+    "files": {
+      "changes.svg": "e434fb66500d57aa",
+      "main.js": "4814eb858ebdd098",
+      "mod.json": "83772b7037a693e3"
+    }
+  },
+  "mods/files-fp": {
+    "version": "0.1.21",
+    "files": {
+      "chevron-down.svg": "50568ece8b1e23fd",
+      "chevron-right.svg": "89ee99f728454128",
+      "file.svg": "dad25d5b13173e65",
+      "folder.svg": "d3be868b5d88e277",
+      "main.js": "94a444eb0e0006ed",
+      "mod.json": "83772b7037a693e3"
+    }
+  },
+  "mods/tabs-fp": {
+    "version": "0.1.21",
+    "files": {
+      "main.js": "4d7d4c04f2ce7925",
+      "mod.json": "82f874482a2c7949",
+      "win-close.svg": "43487517a24e69cd",
+      "win-max.svg": "49e5c05ecbcd7ff6",
+      "win-min.svg": "5f0260126336ed24",
+      "win-restore.svg": "41437f0f74a3b044"
+    }
+  }
+}

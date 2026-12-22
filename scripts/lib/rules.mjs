@@ -33,6 +33,9 @@ export const HERDR_OWNED = new Set([
   "windows.json",
 ]);
 
+/** Root files that are the person's own: status offers to track them. */
+export const OWN_FILES = ["AGENTS.local.md", "keys.json", "programs.json", "settings.json"];
+
 const TEXT = new Set([".js", ".mjs", ".cjs", ".json", ".md", ".svg", ".css", ".txt", ".toml", ".yml", ".yaml"]);
 
 /** Text files are compared and written with LF line endings, so CRLF on Windows isn't a change. */
@@ -51,6 +54,8 @@ export function unitOf(rel) {
 export function refuseReason(unit) {
   const top = unit.split("/")[0];
   if (HERDR_OWNED.has(top)) return `${top} is written by Herdr (per-machine state)`;
-  if (unit.split("/").some((part) => SKIP_NAMES.has(part))) return "caches and installed packages aren't tracked";
+  const parts = unit.split("/");
+  if (parts.some((part) => SKIP_NAMES.has(part))) return "caches and installed packages aren't tracked";
+  if (parts.some((part) => part.startsWith("."))) return "hidden entries hold Herdr's own state";   // layouts/.state
   return null;
 }
