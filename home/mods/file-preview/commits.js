@@ -29,7 +29,7 @@ const SIG_ONLY = GIT + '; r=$1; command -v git >/dev/null 2>&1 || exit 4; ' + SI
 // $1 root, $2 sha. Header \1 name-status \1 numstat \1 patch (against the first parent; capped in bytes).
 const SHOW = GIT + '; r=$1; s=$2; command -v git >/dev/null 2>&1 || exit 4; '
   + 'g show -s --no-color --format="%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%B" "$s" || exit 5; printf "\\001"; '
-  + 'set -- --format= --diff-merges=first-parent -M --no-color --no-ext-diff --no-textconv; '
+  + 'set -- --format= --diff-merges=first-parent -M --no-color --no-ext-diff --no-textconv --submodule=short; '
   + 'g show "$@" --name-status -z "$s"; printf "\\001"; g show "$@" --numstat -z "$s"; printf "\\001"; '
   + 'g show "$@" --patch "$s" | head -c ' + DIFF_BYTES;
 
@@ -38,10 +38,11 @@ const SHOW = GIT + '; r=$1; s=$2; command -v git >/dev/null 2>&1 || exit 4; '
 // when the files differ, so the exit code says nothing past "git is there".
 const CHANGE = GIT + '; r=$1; command -v git >/dev/null 2>&1 || exit 4; '
   + 'case $2 in staged) set -- --cached -M -- ":(top)$3" ${5:+":(top)$5"};; unstaged) set -- -- ":(top)$3";; *) set -- --no-index -- /dev/null "$4";; esac; '
-  + 'set -- --no-color --no-ext-diff --no-textconv "$@"; g diff --numstat -z "$@"; printf "\\001"; g diff "$@" | head -c ' + DIFF_BYTES + '; exit 0';
+  + 'set -- --no-color --no-ext-diff --no-textconv --ignore-submodules=dirty --submodule=short "$@"; g diff --numstat -z "$@"; printf "\\001"; g diff "$@" | head -c ' + DIFF_BYTES + '; exit 0';
 
-// $1 root, $2 "<rev>:<repo path>". The file's bytes, capped.
-const CAT = GIT + '; r=$1; command -v git >/dev/null 2>&1 || exit 4; g cat-file -e "$2" 2>/dev/null || exit 5; g show "$2" | head -c ' + (LIMIT + 1);
+// $1 root, $2 "<rev>:<repo path>". The file's bytes, capped. A path that names a submodule resolves to a
+// commit, which `show` prints with its patch, hence the diff switches.
+const CAT = GIT + '; r=$1; command -v git >/dev/null 2>&1 || exit 4; g cat-file -e "$2" 2>/dev/null || exit 5; g show --no-ext-diff --no-textconv --submodule=short "$2" | head -c ' + (LIMIT + 1);
 
 /** "HEAD -> main, tag: v1, origin/main" → [{ name, kind: "branch" | "remote" | "tag" | "head", current, remote? }]. */
 export function parseRefs(d, remotes) {
@@ -115,7 +116,7 @@ const failure = (r) => (r.code === 4 ? { error: "git is not installed" } : r.cod
  *  | { sig, head, commits, more }
  */
 export async function log(root, on, { skip = 0, count = PAGE, scope = "all" } = {}) {
-  const r = await exec(sh(on), ["-c", LOG, "fp", root, String(skip), String(count + 1), scope], { on }).catch(() => undefined);
+  const r = await exec(await sh(on), ["-c", LOG, "fp", root, String(skip), String(count + 1), scope], { on }).catch(() => undefined);
   if (!r) return undefined;
   if (r.code !== 0) return failure(r);
   const parts = r.stdout.split("\x01");
@@ -137,7 +138,7 @@ export async function log(root, on, { skip = 0, count = PAGE, scope = "all" } = 
 
 /** The refs checksum: changes with any commit, checkout, branch, tag or fetch. undefined when unreachable. */
 export async function signature(root, on) {
-  const r = await exec(sh(on), ["-c", SIG_ONLY, "fp", root], { on }).catch(() => undefined);
+  const r = await exec(await sh(on), ["-c", SIG_ONLY, "fp", root], { on }).catch(() => undefined);
   return r && r.code === 0 ? r.stdout.trim() : undefined;
 }
 
@@ -266,7 +267,7 @@ function patches(text, cutBytes) {
  *    files: [{ status, path, from, add, del, binary, diff: { lines, kinds, cut } | null }], truncated }
  */
 export async function show(root, on, sha, remotes = []) {
-  const r = await exec(sh(on), ["-c", SHOW, "fp", root, sha], { on }).catch(() => undefined);
+  const r = await exec(await sh(on), ["-c", SHOW, "fp", root, sha], { on }).catch(() => undefined);
   if (!r) return undefined;
   if (r.code === 4) return { error: "git is not installed" };
   const parts = r.stdout.split("\x01");
@@ -290,7 +291,7 @@ export async function show(root, on, sha, remotes = []) {
  * -> undefined (unreachable) | { error } | { status, path, from, add, del, binary, diff, truncated }
  */
 export async function change(root, on, section, e) {
-  const r = await exec(sh(on), ["-c", CHANGE, "fp", root, section, e.top, e.path, e.from ?? ""], { on }).catch(() => undefined);
+  const r = await exec(await sh(on), ["-c", CHANGE, "fp", root, section, e.top, e.path, e.from ?? ""], { on }).catch(() => undefined);
   if (!r) return undefined;
   if (r.code === 4) return { error: "git is not installed" };
   const parts = r.stdout.split("\x01"), nums = numstat(parts[0] ?? "");
@@ -304,7 +305,7 @@ export async function change(root, on, section, e) {
  * A file's content at a revision ("<sha>:<path>", path from the repo's top), shaped like readSource's result.
  */
 export async function readAt(root, on, rev, path) {
-  const r = await exec(sh(on), ["-c", CAT, "fp", root, `${rev}:${path}`], { on }).catch(() => undefined);
+  const r = await exec(await sh(on), ["-c", CAT, "fp", root, `${rev}:${path}`], { on }).catch(() => undefined);
   if (!r) return { kind: "error", message: "Cannot read this file (machine unreachable?)" };
   if (r.code === 5) return { kind: "missing", message: "This file is not in that commit" };
   if (r.code !== 0) return { kind: "error", message: (r.stderr || "Cannot read this file").trim().slice(0, 200) };

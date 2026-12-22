@@ -1,6 +1,7 @@
 // Search: the file list of a root (git or find, here or remote), fuzzy path matching, and
 // case-insensitive matches in the shown document.
 import { exec } from "herdr";
+import { GIT } from "./git.js";
 import { sh } from "./sh.js";
 
 // Esc and cmd-f bound to these contexts outrank the app's bindings (Esc closes the popup).
@@ -10,16 +11,16 @@ export const TREE_CONTEXT = "FilePreviewTree", DOC_CONTEXT = "FilePreviewDoc", F
 export const MAX_RESULTS = 200;
 const MAX_GIT = 50000, MAX_FIND = 20000, DEPTH = 12, BYTES = 4000000;
 
-// Prints "git\0" or "find\0", then NUL-separated paths relative to $1. Read-only git flags:
-// nothing is written under .git, so the folder watch stays quiet.
-const LIST = 'cd "$1" 2>/dev/null || exit 2; ' +
-  'if command -v git >/dev/null 2>&1 && [ "$(git --no-optional-locks rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; then ' +
-  'printf "git\\0"; git --no-optional-locks -c core.fsmonitor=false -c core.quotepath=off ls-files --cached --others --exclude-standard -z 2>/dev/null | head -c ' + BYTES + '; exit 0; fi; ' +
+// Prints "git\0" or "find\0", then NUL-separated paths relative to $1. Git through git.js's `g`: it
+// writes nothing under .git, so the folder watch stays quiet, and runs nothing the folder's config names.
+const LIST = GIT + '; cd "$1" 2>/dev/null || exit 2; r=.; ' +
+  'if command -v git >/dev/null 2>&1 && [ "$(g rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; then ' +
+  'printf "git\\0"; g ls-files --cached --others --exclude-standard -z 2>/dev/null | head -c ' + BYTES + '; exit 0; fi; ' +
   'printf "find\\0"; find . -maxdepth ' + DEPTH + ' -name .git -prune -o \\( -type f -o -type l \\) -print 2>/dev/null | head -n ' + MAX_FIND + ' | tr "\\n" "\\0"; exit 0';
 
 /** -> { paths, lower, base, source: "git" | "find", truncated }; rejects when it can't run. */
 export async function listFiles(root, on) {
-  const r = await exec(sh(on), ["-c", LIST, "fp", root], { on });
+  const r = await exec(await sh(on), ["-c", LIST, "fp", root], { on });
   if (r.code !== 0) throw new Error((r.stderr || "Cannot list the files").trim());
   const f = r.stdout.split("\0"), source = f[0] === "git" ? "git" : "find", max = source === "git" ? MAX_GIT : MAX_FIND;
   let truncated = r.stdout.length >= BYTES || (source === "find" && f.length - 2 >= MAX_FIND);

@@ -3,13 +3,13 @@ import {
   parseStatus, parseNumstat, parseNameStatus, parseLog, LOG_FORMAT, parseCounts, parseWorktrees, gitError, hunks, countLines, syncArgs, statusCount,
   parseBranches, BRANCH_FORMAT,
 } from "./parse.js";
+import { READ, STATUS } from "./guard.js";
 
-// Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie): the folder watch would
-// see it, and every refresh would start the next one.
-export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 const MERGES = ["--diff-merges=first-parent"];   // a merge commit diffs against its first parent
-const PLAIN = ["--no-ext-diff", "--no-textconv", "--no-color"];
-const NUMSTAT = ["--numstat", "-z", "--no-renames"];
+// Nothing the folder's config names runs for a diff, and git stays out of submodules, as in guard.js.
+const SAFE = ["--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--submodule=short"];
+const PLAIN = [...SAFE, "--no-color"];
+const NUMSTAT = [...SAFE, "--numstat", "-z", "--no-renames"];
 export const READ_MS = 20000;
 const NETWORK_MS = 120000;
 // Commit and push run the repository's hooks (lint, tests, a build), which can take minutes: Herdr's cap.
@@ -20,15 +20,16 @@ const COUNTED_NEW = 20;   // new files whose lines count toward the summary; pas
 export const LOG_PAGE = 100;
 
 /**
- * Git in one folder on one machine: read() never writes under .git, write() may, network() reaches a remote
- * and never prompts. `shell` is the sh that runs network(): Git for Windows' own on a Windows machine.
+ * Git in one folder on one machine: read() never writes under .git and runs nothing the folder's config names
+ * (`off`: guard.js's arguments that switch off its filters), write() may, network() reaches a remote and never
+ * prompts. `shell()` gives the sh that runs network(): Git for Windows' own on a Windows machine.
  */
-export function gitAt(exec, cwd, on, shell = "sh") {
+export function gitAt(exec, cwd, on, shell = async () => "sh", off = []) {
   return {
-    cwd, on, shell,
-    read: (args) => exec("git", [...READ, ...args], { cwd, on, timeout: READ_MS }),
+    cwd, on,
+    read: (args) => exec("git", [...READ, ...off, ...args], { cwd, on, timeout: READ_MS }),
     write: (args, timeout) => exec("git", args, { cwd, on, timeout }),
-    network: (args, timeout) => exec(shell, ["-c", NO_PROMPT, "git", ...args], { cwd, on, timeout }),
+    network: async (args, timeout) => exec(await shell(), ["-c", NO_PROMPT, "git", ...args], { cwd, on, timeout }),
   };
 }
 
@@ -37,22 +38,13 @@ const stdout = (r) => {
   return r.stdout;
 };
 
-/** The checkout's top folder, or null outside a repository. */
-export async function findRoot(git) {
-  const r = await git.read(["rev-parse", "--show-toplevel"]);
-  return r.code === 0 ? r.stdout.trim() : null;
-}
-
-/** Uncommitted files with lines added and removed, and the commit checked out (null before the first). */
-export async function readChanges(git, readText) {
-  const [status, head] = await Promise.all([
-    git.read(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]),
-    git.read(["rev-parse", "--verify", "HEAD"]),
-  ]);
+/** The files in a `git status` (guard.js's STATUS) with lines added and removed, and the commit checked out (null before the first). */
+export async function readChanges(git, status, readText) {
   const { files, limited } = parseStatus(stdout(status));
-  const headSha = head.code === 0 ? head.stdout.trim() : null;
-  // Before the first commit there is no HEAD to diff against, so staged and unstaged are read apart.
-  const diffs = await Promise.all(headSha
+  const head = await git.read(["rev-parse", "--verify", "HEAD"]), headSha = head.code === 0 ? head.stdout.trim() : null;
+  // Before the first commit there is no HEAD to diff against, so staged and unstaged are read apart. With only
+  // untracked files, or none, there is nothing to diff.
+  const diffs = await Promise.all(files.every((f) => f.fresh) ? [] : headSha
     ? [git.read(["diff", "HEAD", ...NUMSTAT])]
     : [git.read(["diff", "--cached", ...NUMSTAT]), git.read(["diff", ...NUMSTAT])]);
   const stats = parseNumstat(diffs.map(stdout));
@@ -134,9 +126,10 @@ export async function readCommitDiff(git, sha, path) {
 export async function readWorktrees(git, gitIn) {
   const list = parseWorktrees(stdout(await git.read(["worktree", "list", "--porcelain"])));
   await Promise.all(list.slice(0, 30).map(async (w) => {
-    const at = gitIn(w.path);
+    const at = await Promise.resolve(gitIn(w.path)).catch(() => null);
+    if (!at) return;
     const [status, counts] = await Promise.all([
-      at.read(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]).catch(() => null),
+      at.read(STATUS).catch(() => null),
       w.branch ? at.read(["rev-list", "--left-right", "--count", "HEAD...@{u}"]).catch(() => null) : null,
     ]);
     if (status?.code === 0) w.dirty = statusCount(status.stdout);   // counted as the Changes tab counts

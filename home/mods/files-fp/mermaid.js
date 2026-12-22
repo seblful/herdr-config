@@ -87,8 +87,8 @@ export class Mermaid {
   close() { this.closed = true; this.queue = []; this.jobs.clear(); }
 
   /** Called once at copy start: LRU-ish by mtime (cache hits are touched). */
-  prune() {
-    return exec(sh(), ["-c", PRUNE, "fp", dir(), String(KEEP)]).catch(() => {});
+  async prune() {
+    return exec(await sh(), ["-c", PRUNE, "fp", dir(), String(KEEP)]).catch(() => {});
   }
 
   /** A result already known this session, or null. */
@@ -186,7 +186,7 @@ export class Mermaid {
     if (!(await fs.exists(abs).catch(() => false))) return null;
     const size = pngSize(await fs.readFile(abs));
     if (!size) return null;
-    exec(sh(), ["-c", 'touch -- "$1"', "fp", abs]).catch(() => {});   // keeps it among the newest for prune()
+    exec(await sh(), ["-c", 'touch -- "$1"', "fp", abs]).catch(() => {});   // keeps it among the newest for prune()
     this.remember(key, size);
     return { ok: true, path: imagePath(key), w: size.w, h: size.h };
   }
@@ -211,7 +211,7 @@ export class Mermaid {
     let tool = MMDC ? await locate(MMDC) : null;
     if (!tool && !NO_LOOKUP) tool = (await locate(home() + "/.local/share/fnm/aliases/default/bin/mmdc")) ?? (await locate("mmdc")) ?? (await viaShell());
     if (!tool) return { error: MISSING };
-    const b = await exec(sh(), ["-c", FIND_BROWSER, "fp", ...BROWSERS]).catch(() => null);
+    const b = await exec(await sh(), ["-c", FIND_BROWSER, "fp", ...BROWSERS]).catch(() => null);
     const browser = b?.code === 0 ? b.stdout.trim().split("\n")[0] : "";
     if (!browser) return { error: NO_BROWSER };
     await fs.mkdir(dir(), { recursive: true });
@@ -230,7 +230,7 @@ const NODES = ["C:/Program Files/nodejs/node.exe", "node"];
 async function pele() {
   const root = appHome() + "/" + PELE;
   // fp: the renderer is file-preview's, outside this mod's readable folder: test it with sh.
-  const has = await exec(sh(), ["-c", 'test -f "$1"', "fp", root + "node_modules/pele/package.json"]).catch(() => null);
+  const has = await exec(await sh(), ["-c", 'test -f "$1"', "fp", root + "node_modules/pele/package.json"]).catch(() => null);
   if (has?.code !== 0) return null;
   for (const node of NODES) {
     const v = await exec(node, ["--version"]).catch(() => null);
@@ -254,7 +254,7 @@ function peleColors() {
 
 /** { cmd, pre } that runs mmdc, verified with --version; null when it doesn't run. */
 async function locate(path) {
-  const r = await exec(sh(), ["-c", LOCATE, "fp", path]).catch(() => null);
+  const r = await exec(await sh(), ["-c", LOCATE, "fp", path]).catch(() => null);
   if (!r || r.code !== 0) return null;
   const [mmdc, node] = r.stdout.split("\n");
   // node beside mmdc: no reliance on the shebang finding node on exec's minimal PATH.
@@ -265,7 +265,7 @@ async function locate(path) {
 
 /** Last resort: a login shell's PATH (fnm in fish gives a per-session path, valid while it lives). */
 async function viaShell() {
-  const s = await exec(sh(), ["-c", 'printf %s "$SHELL"']).catch(() => null);
+  const s = await exec(await sh(), ["-c", 'printf %s "$SHELL"']).catch(() => null);
   const shells = ["fish", "/opt/homebrew/bin/fish", "/usr/local/bin/fish"];
   if (s?.stdout && !shells.includes(s.stdout)) shells.push(s.stdout);
   for (const sh of shells) {

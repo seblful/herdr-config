@@ -1,8 +1,9 @@
 import { View, div, svg, image } from "gpui-kit";
-import { h_flex } from "gpui-base";
-// file-preview's clone of Herdr's tabs (0.1.12): the same bar plus a Preview button that opens
-// file-preview in the side panel, the stack child "file-preview" of the main-fp layout.
-import { spaces, panes, focused, exec, run, openOverlay, theme, window, shared, layout, settings, keys } from "herdr";
+import { h_flex, ScrollHandle } from "gpui-base";
+// file-preview's clone of Herdr's tabs (0.1.12, with what 0.1.21 fixed): the same bar plus a Preview button that
+// opens file-preview in the side panel, the stack child "file-preview" of the main-fp layout.
+import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, keys } from "herdr";
+import { location, inFront, Pace, repoOf, repoStatus } from "./follow.js";
 
 const PREVIEW = "file-preview";
 const PANEL_W = 368;   // the side panel's width in main-fp.json: where a tab never resized starts
@@ -20,16 +21,16 @@ function previewTip(mac) {
   return "Open or close the file preview" + (k ? ` (${shortcut(k.keys, mac)})` : "");
 }
 
-// fp: the folder the Git panel shows, for the Git button's count. A copy of location() in changes-fp/main.js
-// and READ in changes-fp/git.js: Herdr refuses imports from another mod's folder.
-function location() {
-  const space = spaces().find(s => s.active), f = focused();
-  const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
-  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  return { cwd: pane?.cwd || f?.cwd || space?.folder, on };
+const COUNT_MS = 4000;   // fp: how often the Git button's count is read again
+
+/** A saved object, or an empty one when what's stored isn't one: a bad value must not take the tab bar down. */
+function saved(name) {
+  try {
+    const value = JSON.parse(localStorage.getItem(name) ?? "{}");
+    if (value && typeof value === "object" && !Array.isArray(value)) return value;
+  } catch {}
+  return {};
 }
-// Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie).
-const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -43,30 +44,60 @@ function find(node, id) {
 export default class Tabs extends View {
   init(_props, cx) {
     this.pressed = null;
-    this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
-    this.widths = JSON.parse(localStorage.getItem("widths") ?? "{}");
+    this.scroll = ScrollHandle.new();
+    this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
+    this.panels = saved("panels");
+    this.widths = saved("widths");
     this.dirty = null; this.dirtyKey = null;   // fp: uncommitted files in the focused folder's repo (null: not a repo)
-    cx.timer.every(4000, cx => this.countChanges(cx));
+    this.pace = new Pace(COUNT_MS);
+    cx.timer.every(1000, cx => { if (this.pace.due(Date.now(), inFront())) this.countChanges(cx); });
   }
 
-  /** fp: count uncommitted files (staged, unstaged, untracked) for the Git button; at most one git at a time. */
+  /** fp: count uncommitted files (staged, unstaged, untracked) for the Git button; at most one count at a time. */
   countChanges(cx) {
     const where = location(), k = JSON.stringify(where);
-    // A count older than a minute is taken as hung (git has 15s), so it can't stop the badge for good.
+    // A count older than a minute is taken as hung (git has 20s), so it can't stop the badge for good.
     const busy = this.counting && Date.now() - this.counting.at < 60000;
     if (busy || !where.cwd) { if (!where.cwd && this.dirty !== null) { this.dirty = null; cx.notify(); } return; }
     const run = this.counting = { at: Date.now() };
+    this.pace.began();
     cx.spawn(async cx => {
-      let n = null;
+      let n = null, took = 0;
       try {
-        const r = await exec("git", [...READ, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd: where.cwd, on: where.on, timeout: 15000 });
-        if (r.code === 0) n = r.stdout.split("\0").filter(Boolean).length;
+        const repo = await repoOf(where.cwd, where.on);
+        // A panel that is open has just read the same: its status will do.
+        const scan = repo && await repoStatus(cx, repo.root, where.on, run.at - COUNT_MS, () => this.counting === run);
+        if (scan?.result?.code === 0) n = scan.result.stdout.split("\0").filter(Boolean).length;
+        took = scan?.took ?? 0;
       } catch {}
       if (this.counting !== run) return;   // given up on: a newer count runs
-      this.counting = null;
+      this.counting = null; this.pace.ended(Date.now(), took);
       if (k !== JSON.stringify(location())) return this.countChanges(cx);   // the focus moved meanwhile
       if (n !== this.dirty || k !== this.dirtyKey) { this.dirty = n; this.dirtyKey = k; cx.notify(); }
     });
+  }
+
+  // One tab per wheel notch. A touchpad or smooth-scrolling mouse sends many
+  // small events per gesture: a short swipe or one smoothed notch (about
+  // 25 px) switches one tab, a longer swipe keeps going a tab per 60 px, at
+  // most one every 100 ms so each shows.
+  wheel(e) {
+    if (e.delta_lines) {
+      if (e.delta_lines.y) run(e.delta_lines.y > 0 ? "tab.prev" : "tab.next");
+      return;
+    }
+    const s = this.swipe, now = Date.now();
+    // Phases often arrive only as moves (a macOS touchpad included): a pause
+    // or a turn starts a new gesture.
+    if (e.touch_phase === "started" || now - s.at > 250 || e.delta.y * s.acc < 0) Object.assign(s, { acc: 0, steps: 0 });
+    s.at = now;
+    s.acc += e.delta.y;
+    const need = s.steps ? 60 : 20;
+    if (Math.abs(s.acc) < need || now - s.last < 100) return;
+    s.acc -= Math.sign(s.acc) * need;
+    s.steps++;
+    s.last = now;
+    run(e.delta.y > 0 ? "tab.prev" : "tab.next");
   }
 
   // The side panel's width is remembered per tab (the layout keeps one for the whole window):
@@ -136,13 +167,20 @@ export default class Tabs extends View {
     if (this.dirtyKey !== JSON.stringify(location()) && !this.counting) this.countChanges(cx);   // fp: the focus moved
     const space = spaces().find(p => p.active);
     const shown = space?.tabs ?? [];
+    const active = shown.findIndex(tab => tab.active), selected = shown[active]?.id;
+    if (selected !== this.selected || active !== this.selectedIndex) {
+      this.selected = selected; this.selectedIndex = active;
+      if (active >= 0) this.scroll.scroll_to_item(active);
+    }
     const stop = (_e, cx) => cx.stop_propagation();
     const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", stop).on_click(action).child(label);
     const item = (c, i) => {
       const program = panes().find(p => p.tab === c.id && p.program?.agent)?.program ?? panes().find(p => p.tab === c.id)?.program;
-      const name = /^tb\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name;
+      const name = c.named ? c.name : program?.name ?? "Terminal";   // an unnamed tab's name is only its number
       return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)
+        // A rename or status dot on this or an earlier tab can push the active one out.
+        .when(i <= active, el => el.on_size_change((_size, cx) => { this.scroll.scroll_to_item(active); cx.notify(); }))
         .border(1).border_color(c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover))
         .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = i; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
@@ -186,8 +224,10 @@ export default class Tabs extends View {
     };
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })
-      .on_scroll_wheel(e => { if (Math.abs(e.delta.y) >= 1) run(e.delta.y > 0 ? "tab.prev" : "tab.next"); })
-      .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().children(shown.map(item)))
+      .on_scroll_wheel(e => this.wheel(e))
+      .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().track_scroll(this.scroll)
+        .on_size_change((_size, cx) => { if (active >= 0) { this.scroll.scroll_to_item(active); cx.notify(); } })
+        .children(shown.map(item)))
       .child(button("tab-new", "+", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 })))
       .when(panels, el => el.child(divider()))
       .when(enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))

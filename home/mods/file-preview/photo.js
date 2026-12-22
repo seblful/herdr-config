@@ -57,7 +57,7 @@ export async function readImage(abs, on) {
     if (!(w > 0 && h > 0)) return { kind: "error", message: "Cannot show this image" };
     m = { w, h, ow, oh };
     await fs.writeFile(dir + key + ".json", JSON.stringify(m)).catch(() => {});
-    if (!pruned) { pruned = true; exec(sh(), ["-c", PRUNE, "fp", dir, String(KEEP)]).catch(() => {}); }
+    if (!pruned) { pruned = true; exec(await sh(), ["-c", PRUNE, "fp", dir, String(KEEP)]).catch(() => {}); }
   }
   return { kind: "image", text: key, path: REL + key + ".png", w: m.w, h: m.h, ow: m.ow ?? m.w, oh: m.oh ?? m.h, bytes };
 }

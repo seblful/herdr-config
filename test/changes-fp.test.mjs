@@ -172,7 +172,7 @@ test("git reads have a time limit", async () => {
 
 test("sync: runs through sh with prompts off; push waits for the pre-push hook", async () => {
   const { exec, calls } = fakeExec();
-  const git = gitAt(exec, "/r", null, "C:/Program Files/Git/bin/sh.exe");
+  const git = gitAt(exec, "/r", null, async () => "C:/Program Files/Git/bin/sh.exe");
   const branch = { branch: "main", upstream: "origin/main", remote: "origin", hasHead: true };
   await sync(git, "fetch", branch);
   await sync(git, "push", branch);

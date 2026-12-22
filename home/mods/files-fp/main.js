@@ -1,7 +1,7 @@
 // A lazy file browser for the focused pane's folder, with bounded previews; fp: local text files are editable.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView, Input, InputState } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, openOverlay, nextCommand, appHome } from "herdr";
+import { spaces, exec, readTextFile, writeTextFile, theme, settings, window, openOverlay, nextCommand, appHome } from "herdr";
 // fp additions (copied from mods/file-preview; they share its .pele renderer and .cache)
 import { segment } from "./markdown.js";
 import { isMarkdown } from "./lang.js";
@@ -10,16 +10,13 @@ import { isImage, readImage } from "./photo.js";
 import { writeRemote } from "./remote.js";
 import * as fs from "fs/promises";
 import { sh } from "./sh.js";
+import { location, shown, Pace, Watcher, repoOf, repoStatus } from "./follow.js";
+import { PER_FOLDER, listScripts, parseLists } from "./list.js";
 
-function location() {
-  const space = spaces().find(s => s.active), f = focused();
-  const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
-  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  return { cwd: pane?.cwd || f?.cwd || space?.folder, on, space: space?.id };
-}
-const key = () => JSON.stringify(location());
+const key = () => JSON.stringify({ ...location(), space: spaces().find(s => s.active)?.id });
+const under = (root, path) => (path ? `${root.replace(/\/$/, "")}/${path}` : root);
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
-const PER_FOLDER = 500, TOTAL = 5000;
+const TOTAL = 5000;
 const EDIT_MAX = 400000;   // fp: longer files are shown cut short, so they stay read-only
 const lf = (s) => s?.replace(/\r\n/g, "\n");   // fp: the editor may not keep CRLF; compare without it
 // fp: a draft's key; the same path on two machines is two files.
@@ -30,29 +27,35 @@ const RANK = { A: 1, M: 2, D: 3, U: 4 };
 const NEW_FILE = '[ -e "$1" ] && exit 3; mkdir -p -- "$(dirname -- "$1")" && set -C && : > "$1"';
 const markColor = (mark, t) => (mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked);
 
-async function directory(path, on) {
-  const windowsDirectory = async () => {
-    // Windows PowerShell otherwise uses the console code page; exec decodes UTF-8.
-    // Links keep directory attributes even when dangling; check their target.
-    // Other reparse points (OneDrive's folders) have no LinkType and are folders.
-    // PowerShell reads curly single quotes as quotes too, so they're doubled like '.
-    const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } '" + path.replace(/['‘’‚‛]/g, "$&$&") + "'"], { on });
-    if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
-    const result = JSON.parse(r.stdout || "[]");
-    return Array.isArray(result) ? result : [result];
-  };
-  if (!on && window()?.platform === "windows") return windowsDirectory();
-  const script = 'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
-  let r;
-  try { r = await exec("sh", ["-c", script, "files", path], { on }); }
-  catch (e) {
-    if (on && String(e).includes("cannot start sh: program not found")) return windowsDirectory();
-    throw e;
+/** One folder through PowerShell: for a Windows machine without Git's sh. */
+async function windowsDirectory(path, on) {
+  // Windows PowerShell otherwise uses the console code page; exec decodes UTF-8.
+  // Links keep directory attributes even when dangling; check their target.
+  // Other reparse points (OneDrive's folders) have no LinkType and are folders.
+  // PowerShell reads curly single quotes as quotes too, so they're doubled like '.
+  const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } '" + path.replace(/['‘’‚‛]/g, "$&$&") + "'"], { on });
+  if (r.code !== 0) return null;
+  const result = JSON.parse(r.stdout || "[]");
+  return Array.isArray(result) ? result : [result];
+}
+
+/** fp: several folders at once: each one's entries, or null for one that can't be read (gone, no permission). */
+async function directories(paths, on) {
+  const windows = !on && window()?.platform === "windows" && !settings()?.wsl;
+  const lists = [];
+  try {
+    for (const { script, paths: some } of listScripts(windows ? paths.map((p) => p.replace(/\\/g, "/")) : paths)) {
+      const r = await exec(await sh(on), ["-c", script], { on });
+      if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
+      lists.push(...parseLists(r.stdout, some));
+    }
+    return lists;
+  } catch (e) {
+    if (!windows && !(on && String(e).includes("cannot start sh: program not found"))) throw e;
+    const slow = [];
+    for (const p of paths) slow.push(await windowsDirectory(p, on));   // in turn: each one starts a PowerShell
+    return slow;
   }
-  if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
-  const fields = r.stdout.split("\0"), out = [];
-  for (let i = 0; i + 1 < fields.length; i += 2) out.push({ name: fields[i + 1], dir: fields[i] === "d" });
-  return out;
 }
 
 export default class Files extends View {
@@ -66,64 +69,86 @@ export default class Files extends View {
     this.nameInput = InputState.new({ placeholder: "File name, e.g. notes.md or docs/notes.md" });
     this.nameInput.on("submit", (_e, cx) => this.create(this.nameInput.value(), cx));
     this.nameInput.on("change", (_e, cx) => { if (this.creating?.error) { this.creating.error = null; cx.notify(); } });
+    this.pace = new Pace(); this.watcher = new Watcher(); this.scanned = 0;   // fp: when to read, and the start of the git status shown
     this.refresh(cx);
-    cx.timer.every(10000, cx => this.refresh(cx));
+    cx.timer.every(500, cx => this.tick(cx));
     // fp: "files-fp.open:<path from the root>" (keys.json or herdr-app do), for keys and tests; "new" opens or closes
     // the new-file box (as its button does), "new:<path from the root>" makes that file.
     cx.spawn(async cx => { for (;;) { const c = await nextCommand(); if (c?.startsWith("open:")) { this.show(c.slice(5), cx); cx.notify(); } else if (c?.startsWith("reveal:")) this.reveal(c.slice(7), c.endsWith("/")); else if (c === "save") this.save(cx); else if (c === "collapse") this.collapse(cx); else if (c === "new") this.creating ? this.cancelNew(cx) : this.startNew("", cx); else if (c?.startsWith("new:")) this.create(c.slice(4), cx); } });
   }
 
-  watch(root, cx) {
-    if (this.on || this.watched === root) return;
-    this.watched = root;
-    const context = this.context;
-    cx.spawn(async cx => {
-      try { while (this.context === context) { await watchFolder(root); if (this.current(context)) this.refresh(cx); } }
-      catch { if (this.context === context) this.watched = null; }
-    });
+  /** fp: read the folder again when it's due: after a change in it, or every 10 seconds, while the panel can be seen. */
+  tick(cx) {
+    if (this.pace.due(Date.now(), shown("files-fp")) && !this.busy()) this.refresh(cx, !this.pace.stale);
   }
+
+  /** fp: a load older than a minute is taken as hung (a read that never answers), so it can't freeze the panel. */
+  busy() { return Boolean(this.loading) && Date.now() - this.loading.at < 60000; }
 
   current(context) {
     return this.context === context && key() === context.key;
   }
 
-  async loadFolder(path, context) {
+  /** fp: list the folders (paths from the root) in one go. An open one that can't be read (gone, say) closes; returns those. */
+  async loadFolders(paths, context) {
     const { on, cwd: root } = context;
-    const entries = await directory(path ? `${root}/${path}` : root, on);
-    if (!this.current(context) || (path && !this.folders.has(path))) return;
+    const lists = await directories(paths.map(path => under(root, path)), on);
+    const unread = [];
+    if (!this.current(context)) return unread;
+    paths.forEach((path, i) => {
+      if (path && !this.folders.has(path)) return;   // closed meanwhile, or with a folder above it
+      if (lists[i]) this.keep(path, lists[i]);
+      else if (path) { this.close(path); unread.push(path); }
+      else throw new Error("Cannot list this folder");
+    });
+    return unread;
+  }
+
+  keep(path, entries) {
     const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
     this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
     if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;
   }
 
-  refresh(cx) {
+  /** Close an open folder and those in it. */
+  close(path) {
+    for (const folder of [...this.folders]) if (folder === path || folder.startsWith(path + "/")) {
+      this.folders.delete(folder);
+      this.entries.delete(folder);
+    }
+  }
+
+  /** fp: `poll`: nothing is known to have changed, so a git status the Git panel or the tab bar just ran will do. */
+  refresh(cx, poll = false) {
     const { cwd, on } = location(), next = key();
     if (next !== this.context?.key) {
       if (this.context) this.saved.set(this.context.key, { folders: this.folders, file: this.file });
       const saved = this.saved.get(next);
       this.context = { key: next, cwd, on }; this.root = cwd; this.on = on; this.entries = new Map(); this.folders = new Set(saved?.folders);
-      this.pending = new Set(); this.marks = {}; this.dirMarks = {}; this.show(null); this.watched = null; this.error = null; this.limited = false; this.creating = null;
-      this.loading = null;
+      this.pending = new Set(); this.marks = {}; this.dirMarks = {}; this.show(null); this.error = null; this.limited = false; this.creating = null;
+      this.loading = null; this.pace = new Pace(); this.watcher.stop(); this.scanned = 0;
       if (saved?.file) this.show(saved.file, cx);
     }
-    // fp: a load older than a minute is taken as hung (a read that never answers), so it can't freeze the panel.
-    if (!cwd || (this.loading && Date.now() - this.loading.at < 60000)) return;
+    if (!cwd || this.busy()) return;
     const context = this.context, run = this.loading = { at: Date.now() };
     this.limited = false;
+    this.pace.began();
     cx.spawn(async cx => {
+      let took = 0;
       try {
-        for (const path of ["", ...this.folders]) {
-          if (!this.current(context)) return;
-          await this.loadFolder(path, context);
-        }
+        // Before reading, so that a change during the read is seen. Remote folders wait for the timer.
+        if (!on) this.watcher.start(cwd, cx, cx => { this.pace.changed(); this.tick(cx); });
+        await this.loadFolders(["", ...this.folders], context);
+        if (!this.current(context)) return;
         // fp: marks are keyed by the path under the shown folder. Git writes C:/x where the pane says C:\x,
         // so absolute paths never matched on Windows.
-        const top = await exec("git", ["rev-parse", "--show-prefix"], { cwd, on }).catch(() => null);
-        const marks = {}, dirMarks = {}, prefix = top?.code === 0 ? top.stdout.trim() : "";
-        if (top?.code === 0) {
-          // Writes nothing under .git (index lock, fsmonitor cookie): the folder watch would refresh again.
-          const status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd, on }).catch(() => null);
-          if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean).slice(0, TOTAL)) {
+        const repo = await repoOf(cwd, on).catch(() => null);
+        const marks = {}, dirMarks = {}, prefix = repo?.prefix ?? "";
+        if (repo) {
+          const scan = await repoStatus(cx, repo.root, on, poll ? Math.max(this.scanned + 1, run.at - 5000) : run.at, () => this.context === context && this.loading === run);
+          if (!scan) return;
+          took = scan.took; this.scanned = scan.started;
+          if (scan.result?.code === 0) for (const entry of scan.result.stdout.split("\0").filter(Boolean).slice(0, TOTAL)) {
             const xy = entry.slice(0, 2);
             const path = entry.slice(3).replace(/\/$/, "");
             if (!path.startsWith(prefix)) continue;   // outside the shown folder
@@ -136,26 +161,25 @@ export default class Files extends View {
           }
         }
         if (!this.current(context) || this.loading !== run) return;
-        this.marks = marks; this.dirMarks = dirMarks; this.error = null; this.watch(cwd, cx);
+        this.marks = marks; this.dirMarks = dirMarks; this.error = null;
         await this.recheck(cx);   // fp
       } catch (e) { if (this.current(context)) this.error = String(e); }
-      finally { if (this.loading === run) this.loading = null; cx.notify(); }
+      finally {
+        if (this.loading === run) { this.loading = null; this.pace.ended(Date.now(), took); }
+        cx.notify();
+      }
     });
   }
 
   toggle(path, cx) {
-    if (this.folders.has(path)) {
-      for (const folder of [...this.folders]) if (folder === path || folder.startsWith(path + "/")) {
-        this.folders.delete(folder);
-        this.entries.delete(folder);
-      }
-    } else {
+    if (this.folders.has(path)) this.close(path);
+    else {
       this.folders.add(path);
       if (!this.entries.has(path) && !this.pending.has(path)) {
         const context = this.context;
         this.pending.add(path);
         cx.spawn(async cx => {
-          try { await this.loadFolder(path, context); }
+          try { if ((await this.loadFolders([path], context)).length) this.error = `Cannot read ${path}`; }
           catch (e) { if (this.current(context)) this.error = String(e); }
           finally { if (this.context === context) this.pending.delete(path); cx.notify(); }
         });
@@ -201,11 +225,11 @@ export default class Files extends View {
     if (error) { this.creating.error = error; cx.notify(); return; }
     if (this.creating.busy) return;
     this.creating.busy = true; this.creating.error = null;
-    const path = parts.join("/"), context = this.context, root = this.root, on = this.on, abs = `${root}/${path}`;
+    const path = parts.join("/"), context = this.context, root = this.root, on = this.on, abs = under(root, path);
     cx.spawn(async cx => {
       try {
         // sh, here too: the mod's fs may not make folders outside its own. Git's sh takes C:/x, not C:\x.
-        const r = await exec(sh(on), ["-c", NEW_FILE, "files", on ? abs : abs.replace(/\\/g, "/")], { on });
+        const r = await exec(await sh(on), ["-c", NEW_FILE, "files", on ? abs : abs.replace(/\\/g, "/")], { on });
         if (r.code === 3) throw new Error(`${path} already exists`);
         if (r.code !== 0) throw new Error(r.stderr.trim() || "Cannot create this file");
         if (!this.current(context)) return;
@@ -213,7 +237,7 @@ export default class Files extends View {
         const folders = parts.slice(0, -1).map((_p, i) => parts.slice(0, i + 1).join("/"));
         for (const folder of folders) this.folders.add(folder);
         this.show(path, cx);
-        for (const folder of ["", ...folders]) await this.loadFolder(folder, context);   // the tree has it on the way back
+        await this.loadFolders(["", ...folders], context);   // the tree has it on the way back
       } catch (e) {
         if (this.current(context) && this.creating) this.creating = { error: String(e?.message ?? e), busy: false };
       } finally { cx.notify(); }
@@ -436,7 +460,7 @@ export default class Files extends View {
   /** Write the open file's text here or on its machine; force: over whatever is there now. */
   async put(ed, text, force) {
     if (!ed.on) return writeTextFile(ed.abs, text, force ? await readTextFile(ed.abs) : ed.base);
-    const io = { exec, read: (p, on) => readTextFile(p, { on }), fs, shell: sh(null), cache: appHome() + "/mods/files-fp/.cache/" };
+    const io = { exec, read: (p, on) => readTextFile(p, { on }), fs, shell: await sh(null), cache: appHome() + "/mods/files-fp/.cache/" };
     return writeRemote(io, ed.on, ed.abs, text, force ? null : ed.base);
   }
 

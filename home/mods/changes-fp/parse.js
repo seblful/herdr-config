@@ -215,9 +215,11 @@ export function within(work, ms, sleep, what) {
  */
 export class Gate {
   constructor(limit) { this.limit = limit; this.run = null; }
+  /** Whether a load runs that is still young enough to wait for. */
+  blocks(now = Date.now()) { return this.run !== null && now - this.run.at < this.limit; }
   /** A token for a new load, or null while a younger one runs; `force` starts one anyway. */
   enter(now = Date.now(), force = false) {
-    if (this.run && !force && now - this.run.at < this.limit) return null;
+    if (!force && this.blocks(now)) return null;
     return (this.run = { at: now });
   }
   /** Whether `run` is still the load in charge, so its results may be shown. */

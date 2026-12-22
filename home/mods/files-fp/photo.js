@@ -47,7 +47,7 @@ export async function readImage(abs, on) {
   if (!m || !(await fs.exists(png).catch(() => false))) {
     const cmd = await findNode();
     if (!cmd) return { kind: "error", message: "Showing images needs Node.js" };
-    const has = await exec(sh(), ["-c", 'test -f "$1"', "fp", root + PELE + "node_modules/@resvg/resvg-js/package.json"]).catch(() => null);
+    const has = await exec(await sh(), ["-c", 'test -f "$1"', "fp", root + PELE + "node_modules/@resvg/resvg-js/package.json"]).catch(() => null);
     if (has?.code !== 0)
       return { kind: "error", message: "Showing images needs npm install in mods/file-preview/.pele" };
     await fs.mkdir(dir, { recursive: true });
@@ -58,7 +58,7 @@ export async function readImage(abs, on) {
     if (!(w > 0 && h > 0)) return { kind: "error", message: "Cannot show this image" };
     m = { w, h, ow, oh };
     await fs.writeFile(dir + key + ".json", JSON.stringify(m)).catch(() => {});
-    if (!pruned) { pruned = true; exec(sh(), ["-c", PRUNE, "fp", dir, String(KEEP)]).catch(() => {}); }
+    if (!pruned) { pruned = true; exec(await sh(), ["-c", PRUNE, "fp", dir, String(KEEP)]).catch(() => {}); }
   }
   return { kind: "image", text: key, path: REL + key + ".png", w: m.w, h: m.h, ow: m.ow ?? m.w, oh: m.oh ?? m.h, bytes };
 }

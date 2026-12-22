@@ -5,9 +5,9 @@ import { execFile } from "node:child_process";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, delimiter } from "node:path";
+import { SHELL } from "./lib/herdr.mjs";
 import { writeRemote } from "../home/mods/files-fp/remote.js";
 
-const SHELL = process.platform === "win32" ? "C:/Program Files/Git/bin/sh.exe" : "sh";
 // The fake hc keeps its arguments, one per line, and what it read, then answers as $FAKE_HC says.
 const FAKE = '#!/bin/sh\nprintf "%s\\n" "$@" > "$OUT.args"\ncat > "$OUT.in"\n[ "$FAKE_HC" = fail ] && { echo "machine_unknown" >&2; exit 1; }\necho "{}"\n';
 

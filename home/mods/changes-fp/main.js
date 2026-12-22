@@ -1,24 +1,22 @@
 // The Git panel: branches and where each is checked out, uncommitted changes with their diffs, and the history.
-// Started as a clone of Herdr's changes mod (0.1.17). git.js runs git, parse.js reads its output, ui.js draws.
+// Started as a clone of Herdr's changes mod (0.1.17, with what 0.1.21 fixed). git.js runs git, parse.js reads its
+// output, ui.js draws; follow.js says which folder and when to read it, guard.js keeps its git config from running
+// anything.
 import { View, div } from "gpui-kit";
 import { v_flex, InputState } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, nextCommand, run, openOverlay, home, window, checking } from "herdr";
+import { spaces, panes, exec, readTextFile, theme, settings, nextCommand, run, openOverlay, home, window, checking } from "herdr";
 import { EMPTY_DIFF, diffView, clip, slash, inside, Gate, within, branchRows } from "./parse.js";
+import { location, shown, Pace, Watcher, repoOf, repoStatus } from "./follow.js";
+import { filtersOff } from "./guard.js";
+import { sh } from "./sh.js";
 import * as git from "./git.js";
 import * as ui from "./ui.js";
 
-/** The folder the panel shows: the focused pane's, else its space's; and the machine it's on. */
-function location() {
-  const space = spaces().find((s) => s.active), f = focused();
-  const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
-  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  return { cwd: pane?.cwd || f?.cwd || space?.folder, on };
-}
 const where = () => JSON.stringify(location());
 const caseless = () => window().platform === "windows";
-// Herdr's exec has a minimal PATH without Git's sh on Windows; Git for Windows' sh.exe sets up its own.
-const shell = (on) => (!on && caseless() ? "C:/Program Files/Git/bin/sh.exe" : "sh");
-const gitIn = (path, on) => git.gitAt(exec, path, on, shell(on));
+const gitIn = (path, on, off) => git.gitAt(exec, path, on, () => sh(on), off);
+/** Git in a folder whose filters aren't known yet (another worktree can have its own). */
+const gitInNew = async (path, on) => gitIn(path, on, await filtersOff(exec, path, on, git.READ_MS));
 // Past this a load counts as hung: reads time out at 20s, so a healthy one never gets near it.
 const LOAD_LIMIT_MS = 60000;
 
@@ -62,6 +60,10 @@ export default class Changes extends View {
     this.gate = new Gate(LOAD_LIMIT_MS);   // the load running, if any
     this.readAt = null;          // when the folder was last read in full
     this.message = "";
+    this.messages = new Map();   // messages not committed yet in other repositories, by messageFor
+    this.messageFor = null;      // the repository the message in the box is for
+    this.pace = new Pace(); this.watcher = new Watcher();
+    this.scanned = 0;            // when the git status shown was started
     this.handle = cx.focus_handle();
     this.input = InputState.new({ placeholder: "Commit message" });
     this.input.on("change", (_e, cx) => {
@@ -74,7 +76,7 @@ export default class Changes extends View {
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
     if (checking()) return;
     this.refresh(cx);
-    cx.timer.every(10000, (cx) => this.refresh(cx));
+    cx.timer.every(500, (cx) => this.tick(cx));
     cx.spawn(async (cx) => { for (;;) { this.command(await nextCommand(), cx); cx.notify(); } });
   }
 
@@ -104,41 +106,59 @@ export default class Changes extends View {
   /** One visit to a folder: what an earlier visit to the same folder read is stale too. */
   current(context) { return this.context === context && where() === context.key; }
 
-  /** Read the folder again; `force` (the Refresh button) drops a load still running and starts over. */
-  refresh(cx, force = false) {
+  /** Read the folder again when it's due: after a change in it, or every 10 seconds, while the panel can be seen. */
+  tick(cx) {
+    const now = Date.now(), due = this.pace.due(now, shown("changes-fp"));
+    if (due && !this.committing && !this.gate.blocks(now)) this.refresh(cx, false, !this.pace.stale);
+  }
+
+  /**
+   * Read the folder again; `force` (the Refresh button) drops a load still running and starts over. `poll`: nothing
+   * is known to have changed, so a git status the Files panel or the tab bar just ran will do.
+   */
+  refresh(cx, force = false, poll = false) {
     const { cwd, on } = location(), key = JSON.stringify({ cwd, on });
     if (key !== this.context?.key) {
       Object.assign(this, fresh());
-      this.context = { key }; this.menu = false; this.note = null; this.notice = null; this.blocked = null; this.watched = null; this.readAt = null;
-      this.clearFilter();
-      this.message = ""; this.input.set_value("");
+      this.context = { key }; this.menu = false; this.note = null; this.notice = null; this.blocked = null; this.readAt = null;
+      this.pace = new Pace(); this.watcher.stop(); this.scanned = 0;
+      this.clearFilter();   // the commit message stays until keepMessage() knows the new folder's repository
       // A load left behind in another folder (a slow git, a read that never ends) must not hold this one.
       this.gate.reset(); this.queued = false;
     }
     if (!cwd || this.committing) return;
-    const context = this.context, run = this.gate.enter(Date.now(), force);
+    const context = this.context, at = Date.now(), run = this.gate.enter(at, force);
     // Asked for meanwhile (a fetch or push just ended): it runs as soon as this one ends.
     if (!run) { this.queued = true; return; }
     const live = () => this.current(context) && this.gate.holds(run);
     if (force) cx.notify();
+    this.pace.began();
     cx.spawn(async (cx) => {
+      let took = 0;
       try {
-        const root = await git.findRoot(gitIn(cwd, on));
+        const root = (await repoOf(cwd, on, force))?.root;
         if (!live()) return;
+        this.keepMessage(root, on);
         if (!root) { Object.assign(this, fresh()); this.repo.error = "Not a git repository"; return; }
-        const repo = gitIn(root, on);
+        // Refresh whenever anything in a local repository changes; a remote one waits for the timer.
+        if (!on) this.watcher.start(root, cx, (cx) => { this.pace.changed(); this.tick(cx); });
+        const scan = await repoStatus(cx, root, on, poll ? Math.max(this.scanned + 1, at - 5000) : at, () => this.context === context);
+        if (!scan || !live()) return;
+        took = scan.took;
+        if (scan.error) throw scan.error;
+        const repo = gitIn(root, on, scan.off);
         const readText = (p) => within(readTextFile(p, { on }), git.READ_MS, (ms) => cx.sleep(ms), "Reading a file");
-        const [changes, branch] = await Promise.all([git.readChanges(repo, readText), git.readBranch(repo)]);
+        const [changes, branch] = await Promise.all([git.readChanges(repo, scan.result, readText), git.readBranch(repo)]);
         if (!live()) return;
         this.repo = { git: repo, root, ...changes, error: null };
         this.branch = branch;
-        this.readAt = Date.now();
-        this.watch(root, cx);
+        this.readAt = Date.now(); this.scanned = scan.started;
         if (this.mode === "history" && (changes.headSha !== this.history.headSha || this.historyStale())) this.loadHistory(cx, false);
         if (this.menu) this.loadMenu(cx);
         await this.showChanges(context, cx);
       } catch (e) { if (live()) this.repo.error = String(e?.message ?? e); }
       finally {
+        if (this.gate.holds(run)) this.pace.ended(Date.now(), took);
         this.gate.leave(run);
         if (this.queued && !this.gate.busy) { this.queued = false; this.refresh(cx); }
         cx.notify();
@@ -146,18 +166,20 @@ export default class Changes extends View {
     });
   }
 
-  /** Refresh whenever anything in a local repository changes; a remote one waits for the timer. */
-  watch(root, cx) {
-    if (this.repo.git.on || this.watched === root) return;
-    this.watched = root;
-    cx.spawn(async (cx) => {
-      try {
-        while (this.watched === root) {
-          await watchFolder(root);
-          if (this.watched === root) this.refresh(cx);
-        }
-      } catch { this.watched = null; }
-    });
+  /**
+   * The commit message is one repository's: moving around in it (a `cd`) keeps the message, moving to another puts it
+   * away and brings back that one's. No root: a folder outside any repository.
+   */
+  keepMessage(root, on) {
+    const repo = root ? JSON.stringify([on, root]) : null;
+    if (repo === this.messageFor) return;
+    if (this.messageFor) {
+      if (this.message.trim()) this.messages.set(this.messageFor, this.message);
+      else this.messages.delete(this.messageFor);
+    }
+    this.messageFor = repo;
+    this.message = this.messages.get(repo) ?? "";
+    this.input.set_value(this.message);
   }
 
   // ——— Changes
@@ -193,14 +215,16 @@ export default class Changes extends View {
   }
 
   commit(cx) {
-    const repo = this.repo.git, message = this.message.trim(), context = this.context;
+    const repo = this.repo.git, message = this.message.trim(), context = this.context, box = this.messageFor;
     // Commit all stages with `git add -A`, so a read still running doesn't matter: it needs only a change to commit.
     if (!message || !repo || !this.repo.files.length || this.committing || context?.key !== where()) return;
     this.committing = true; this.note = null;
     cx.spawn(async (cx) => {
       try {
         await git.commitAll(repo, message);
-        if (this.current(context)) { this.message = ""; this.input.set_value(""); }
+        // Only the message that was committed goes: one typed meanwhile, or in another repository, stays.
+        if (this.messageFor === box) { if (this.message.trim() === message) { this.message = ""; this.input.set_value(""); } }
+        else if (this.messages.get(box)?.trim() === message) this.messages.delete(box);
       } catch (e) { if (this.current(context)) this.note = `Commit failed: ${e?.message ?? e}`; }
       finally { this.committing = false; this.refresh(cx); cx.notify(); }
     });
@@ -238,7 +262,7 @@ export default class Changes extends View {
     t.loading = true;
     cx.spawn(async (cx) => {
       try {
-        const [list, branches] = await Promise.all([git.readWorktrees(repo, (path) => gitIn(path, repo.on)), git.readBranches(repo)]);
+        const [list, branches] = await Promise.all([git.readWorktrees(repo, (path) => gitInNew(path, repo.on)), git.readBranches(repo)]);
         if (this.current(context)) { t.list = list; t.branches = branches; t.error = null; }
       } catch (e) { if (this.current(context)) { t.list = t.list ?? []; t.branches = t.branches ?? []; t.error = String(e?.message ?? e); } }
       finally { t.loading = false; cx.notify(); }

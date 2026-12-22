@@ -4,14 +4,61 @@ import { sh } from "./sh.js";
 
 // Reads that write nothing under .git (no index refresh, lock or fsmonitor cookie): the folder
 // watch would see the write and start the next refresh. quotepath=off keeps UTF-8 names raw.
-export const GIT = 'g() { git --no-optional-locks -c core.fsmonitor=false -c core.quotepath=off -c diff.autoRefreshIndex=false -C "$r" "$@"; }';
+//
+// The folder isn't trusted. A copied or downloaded folder brings its own .git/config (`git clone`
+// doesn't copy it), and these reads run every few seconds in whatever folder is shown, so nothing
+// that config names may run:
+// - Filters. `filter.<name>.clean` and `.process` run on every tracked file that `status` or `diff`
+//   re-hashes, and a copied folder's stale stat info makes that every file, on every poll. A filter
+//   can't be named by wildcard, so before its first git call `g` lists the repo's filters (`git
+//   config` runs nothing) and blanks each one through GIT_CONFIG_*, which git treats like -c: empty
+//   clean, smudge and process commands, and `required` off so that isn't an error. Names are
+//   newline-separated: git refuses a newline in a subsection name. The listing follows [include] /
+//   [includeIf] (--includes: a file option like --local doesn't by default) and also reads the
+//   worktree's own config.worktree (--worktree; without that extension it reads .git/config again,
+//   which only repeats names). Either listing may fail on its own, so neither can cut the other
+//   short. From a subfolder, --local still reads the repo's config. Filters set in your global or
+//   system config are yours, not the folder's, and stay on (git-lfs keeps working).
+// - Submodules. `status` and a work-tree `diff` run another git inside each submodule, under that
+//   submodule's own config and filters. The scripts pass --ignore-submodules=dirty, on the command
+//   line so that neither diff.ignoreSubmodules nor submodule.<name>.ignore (.git/config or
+//   .gitmodules) can turn it back off, and git never goes inside: a submodule on another commit is
+//   still marked, one with uncommitted changes inside is not. Patches pass --submodule=short, since
+//   diff.submodule=diff would run a diff inside the submodule too.
+// - Fetches. In a partial clone (extensions.partialClone), any read that meets a missing object
+//   fetches it from the promisor remote, and the transport runs what the config names:
+//   core.sshCommand, an ext:: url, remote.<name>.uploadpack. GIT_NO_LAZY_FETCH turns the fetch into
+//   an error; for a git too old to know it, the empty GIT_ALLOW_PROTOCOL allows no transport at all
+//   (it outranks protocol.<name>.allow in any config), and protocol.allow=never with each
+//   protocol.<name>.allow=never says the same from the command line, which outranks the repo's own
+//   values. With no fetch, no credential helper or askpass program runs either.
+// - Signatures. log.showSignature would make `log` and `show` run the gpg program (openpgp, ssh or
+//   x509, by gpg.format) on signed commits; it's off, and each program is `false` in case.
+// - Pager. pager.<command> and core.pager only run when git writes to a terminal, which these
+//   don't; --no-pager keeps it that way.
+// The diffs also pass --no-ext-diff --no-textconv (diff.external, diff.<driver>.command and
+// .textconv). Hooks need no switch: none of these commands runs one, and with nothing written
+// under .git, not even post-index-change.
+// (The variables are fp-prefixed: the scripts that use `g` keep short names like $n and $s.)
+const FILTERS = 'fpF() { fpF=1; fpI=${GIT_CONFIG_COUNT:-0}; '
+  + 'fpN=$(git -C "$r" config --local --includes --name-only --get-regexp "^filter[.]" 2>/dev/null; '
+  + 'git -C "$r" config --worktree --includes --name-only --get-regexp "^filter[.]" 2>/dev/null; true); '
+  + 'fpS=$IFS; IFS="\n"; set -f; for fpK in $fpN; do case "$fpK" in filter.*.*) ;; *) continue;; esac; fpK=${fpK#filter.}; fpK=${fpK%.*}; '
+  + 'for fpV in clean smudge process; do export "GIT_CONFIG_KEY_$fpI=filter.$fpK.$fpV" "GIT_CONFIG_VALUE_$fpI="; fpI=$((fpI+1)); done; '
+  + 'export "GIT_CONFIG_KEY_$fpI=filter.$fpK.required" "GIT_CONFIG_VALUE_$fpI=false"; fpI=$((fpI+1)); done; '
+  + 'set +f; IFS=$fpS; export GIT_CONFIG_COUNT=$fpI; }';
+const PROTOCOLS = ["file", "ssh", "git", "http", "https", "ext"].map((p) => ` -c protocol.${p}.allow=never`).join("");
+export const GIT = 'export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=; ' + FILTERS + '; g() { [ -n "$fpF" ] || fpF; '
+  + 'git --no-pager --no-optional-locks -c core.fsmonitor=false -c core.quotepath=off -c diff.autoRefreshIndex=false '
+  + '-c log.showSignature=false -c gpg.program=false -c gpg.ssh.program=false -c gpg.x509.program=false '
+  + '-c protocol.allow=never' + PROTOCOLS + ' -C "$r" "$@"; }';
 
 // $1 root (git -C, so a remote root works the same). Prints "<prefix of the root in its repo>\0" then the porcelain status.
 // Exit 4: no git; 5: not a work tree.
-const STATUS = GIT + '; r=$1; command -v git >/dev/null 2>&1 || exit 4; p=$(g rev-parse --show-prefix 2>/dev/null) || exit 5; printf "%s\\0" "$p"; g status --porcelain=v1 -z --untracked-files=all';
+const STATUS = GIT + '; r=$1; command -v git >/dev/null 2>&1 || exit 4; p=$(g rev-parse --show-prefix 2>/dev/null) || exit 5; printf "%s\\0" "$p"; g status --porcelain=v1 -z --untracked-files=all --ignore-submodules=dirty';
 
 // $1 root, $2 file relative to it. Prints the file's status, \1, H or N (HEAD or none), \1, the diff.
-const DIFF = GIT + '; r=$1; f=$2; command -v git >/dev/null 2>&1 || exit 4; g rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 5; g status --porcelain=v1 -z --untracked-files=all -- "$f" || exit 5; printf "\\001"; if g rev-parse -q --verify HEAD >/dev/null; then printf "H\\001"; g diff --no-color --no-ext-diff --no-textconv -U0 HEAD -- "$f"; else printf "N\\001"; fi';
+const DIFF = GIT + '; r=$1; f=$2; command -v git >/dev/null 2>&1 || exit 4; g rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 5; g status --porcelain=v1 -z --untracked-files=all --ignore-submodules=dirty -- "$f" || exit 5; printf "\\001"; if g rev-parse -q --verify HEAD >/dev/null; then printf "H\\001"; g diff --no-color --no-ext-diff --no-textconv --ignore-submodules=dirty --submodule=short -U0 HEAD -- "$f"; else printf "N\\001"; fi';
 
 const MAX_ENTRIES = 20000;
 
@@ -34,7 +81,7 @@ const RANK = { "!": 3, M: 2, A: 1, U: 1 };
  * `from` from the repo's top; status a name-status letter) and a string that changes when any entry does.
  */
 export async function status(root, on) {
-  const r = await exec(sh(on), ["-c", STATUS, "fp", root], { on }).catch(() => undefined);
+  const r = await exec(await sh(on), ["-c", STATUS, "fp", root], { on }).catch(() => undefined);
   if (!r) return undefined;
   if (r.code !== 0) return null;
   const f = r.stdout.split("\0"), prefix = f[0], files = new Map(), folders = new Map();
@@ -74,7 +121,7 @@ const lineCount = (text) => (text ? text.split("\n").length - Number(text.endsWi
  * Lines from 1; a deletion n sits after line n (0: above the first).
  */
 export async function changes(root, rel, text, on) {
-  const r = await exec(sh(on), ["-c", DIFF, "fp", root, rel], { on }).catch(() => undefined);
+  const r = await exec(await sh(on), ["-c", DIFF, "fp", root, rel], { on }).catch(() => undefined);
   if (!r) return undefined;
   if (r.code !== 0) return null;
   const [st, head, diff = ""] = splitOnce(r.stdout);
