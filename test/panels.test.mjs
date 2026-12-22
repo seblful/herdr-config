@@ -106,7 +106,7 @@ test("Files panel: an open folder that is deleted closes, and the rest still upd
   const dir = await repo(`${await folder(t)}/r`, { "src/deep/a.txt": "a\n", "b.txt": "b\n" });
   focus(dir);
   const panel = await start("files-fp");
-  await until(() => panel.entries.get("")?.length === 2, "the folder");
+  await until(() => !panel.loading && panel.entries.get("")?.length === 2, "the first read");   // one still running would take the refresh below
   panel.toggle("src", cx);
   await until(() => panel.entries.get("src")?.length === 1, "src");
   panel.toggle("src/deep", cx);
