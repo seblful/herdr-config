@@ -98,4 +98,5 @@ The rules are in `scripts/lib/rules.mjs`.
 
 Built and tested on Windows. The Windows-only parts fall back on their own: plain `sh` instead
 of Git's, `node` from the PATH, `open -R` or `xdg-open` instead of Explorer. They haven't
-been tried in Herdr on macOS or Linux.
+been tried in Herdr on macOS or Linux. On Linux, right-click needs `xdg-utils`, and `gtk-launch` (part of GTK) for
+files that go to the text editor; without it, or without a default program for plain text, the folder opens.

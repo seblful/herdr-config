@@ -8,7 +8,7 @@ import { isMarkdown } from "./lang.js";
 import { Mermaid, cacheKey, themeOf } from "./mermaid.js";
 import { isImage, readImage } from "./photo.js";
 import { writeRemote } from "./remote.js";
-import { opener, realFile } from "./open.js";
+import { opener, realFile, start } from "./open.js";
 import * as fs from "fs/promises";
 import { sh } from "./sh.js";
 import { location, shown, Pace, Watcher, repoOf, repoStatus } from "./follow.js";
@@ -74,8 +74,8 @@ export default class Files extends View {
     this.refresh(cx);
     cx.timer.every(500, cx => this.tick(cx));
     // fp: "files-fp.open:<path from the root>" (keys.json or herdr-app do), for keys and tests; "new" opens or closes
-    // the new-file box (as its button does), "new:<path from the root>" makes that file.
-    cx.spawn(async cx => { for (;;) { const c = await nextCommand(); if (c?.startsWith("open:")) { this.show(c.slice(5), cx); cx.notify(); } else if (c?.startsWith("reveal:")) this.reveal(c.slice(7), c.endsWith("/")); else if (c === "save") this.save(cx); else if (c === "collapse") this.collapse(cx); else if (c === "new") this.creating ? this.cancelNew(cx) : this.startNew("", cx); else if (c?.startsWith("new:")) this.create(c.slice(4), cx); } });
+    // the new-file box (as its button does), "new:<path from the root>" makes that file; "outside:<path from the root>" is a right-click on that file.
+    cx.spawn(async cx => { for (;;) { const c = await nextCommand(); if (c?.startsWith("open:")) { this.show(c.slice(5), cx); cx.notify(); } else if (c?.startsWith("reveal:")) this.reveal(c.slice(7), c.endsWith("/")); else if (c?.startsWith("outside:")) this.openOutside(c.slice(8)); else if (c === "save") this.save(cx); else if (c === "collapse") this.collapse(cx); else if (c === "new") this.creating ? this.cancelNew(cx) : this.startNew("", cx); else if (c?.startsWith("new:")) this.create(c.slice(4), cx); } });
   }
 
   /** fp: read the folder again when it's due: after a change in it, or every 10 seconds, while the panel can be seen. */
@@ -405,15 +405,15 @@ export default class Files extends View {
     const p = window()?.platform, abs = path ? `${this.root}/${path}` : this.root;
     if (p === "windows") { const w = abs.replace(/\//g, "\\"); exec("explorer.exe", dir ? [w] : [`/select,${w}`]).catch(() => {}); }   // explorer exits 1 even when it worked
     else if (p === "macos") exec("open", dir ? [abs] : ["-R", abs]).catch(() => {});
-    else exec("xdg-open", [dir ? abs : abs.replace(/\/[^/]*$/, "")]).catch(() => {});
+    else start(exec, "sh", "xdg-open", [dir ? abs : abs.replace(/\/[^/]*$/, "")]);   // may last as long as the file manager
   }
 
   /** fp: a file (path from the root) in its default program or the text editor (open.js); a program is only shown, never run. Local only. */
   async openOutside(path) {
     if (this.on || !this.root) return;
-    const abs = await realFile(exec, await sh(null), `${this.root}/${path}`), open = abs && opener(window()?.platform, abs);   // by the type of the file itself, not of a link to it
+    const shell = await sh(null), abs = await realFile(exec, shell, `${this.root}/${path}`), open = abs && opener(window()?.platform, abs);   // by the type of the file itself, not of a link to it
     if (!open) return this.reveal(path, false);
-    exec(...open).catch(() => {});   // explorer exits 1 even when it worked
+    start(exec, shell, ...open);
   }
 
   // ——— fp: editing. Text files edit in place, here or on another machine; ctrl-s or Save writes them only

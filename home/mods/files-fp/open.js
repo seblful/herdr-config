@@ -19,6 +19,15 @@ export async function realFile(exec, shell, abs) {
   return r?.code === 0 ? r.stdout.replace(/\r?\n$/, "") || null : null;
 }
 
+// Linux has no one command for "the text editor": the default program for plain text ($1: the file), else its folder.
+const LINUX_TEXT = 'app=$(xdg-mime query default text/plain 2>/dev/null); { [ -n "$app" ] && gtk-launch "$app" "$1"; } || exec xdg-open "$(dirname -- "$1")"';
+
+// Herdr's exec ends what it started after its time limit, which would close an editor in use: sh starts it and leaves.
+const START = 'MSYS_NO_PATHCONV=1 "$@" </dev/null >/dev/null 2>&1 &';
+
+/** Start a program that goes on by itself; says nothing about how it ends. */
+export const start = (exec, shell, command, args) => exec(shell, ["-c", START, "files", command, ...args]).catch(() => null);
+
 /** [command, args] for the file at abs (a real path: see realFile), or null to show it in the file manager instead. */
 export function opener(platform, abs) {
   if (PROGRAM.test(abs)) return null;
@@ -28,5 +37,5 @@ export function opener(platform, abs) {
     return [document ? "explorer.exe" : "notepad.exe", [abs.replace(/\//g, "\\")]];
   }
   if (platform === "macos") return ["open", document ? [abs] : ["-t", abs]];
-  return document ? ["xdg-open", [abs]] : null;   // no command for "the text editor" that every Linux has
+  return document ? ["xdg-open", [abs]] : ["sh", ["-c", LINUX_TEXT, "files", abs]];
 }
