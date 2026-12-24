@@ -10,7 +10,16 @@ const DOCUMENT = new RegExp("\\.(" + [
 // Nothing to read in an editor: shown in the file manager. For convenience, not safety: missing here means the text editor.
 const PROGRAM = /\.(exe|com|scr|pif|dll|msi|msp|msix|appx|cpl|jar|lnk|app|appimage|iso|dmg)$/i;
 
-/** [command, args] for the file at abs, or null to show it in the file manager instead. */
+// $1 a file: its real path, links followed; fails for anything but a file. Git's sh says /c/x where Windows needs C:/x.
+const REAL = 'p=$(readlink -f -- "$1") && [ -f "$p" ] || exit 1; if command -v cygpath >/dev/null 2>&1; then cygpath -m -- "$p"; else printf "%s\\n" "$p"; fi';
+
+/** The file that abs, perhaps a link, leads to: a link's name says nothing about what opens. Null when it can't be told. */
+export async function realFile(exec, shell, abs) {
+  const r = await exec(shell, ["-c", REAL, "files", abs.replace(/^[a-z]:.*/is, (p) => p.replace(/\\/g, "/"))]).catch(() => null);
+  return r?.code === 0 ? r.stdout.replace(/\r?\n$/, "") || null : null;
+}
+
+/** [command, args] for the file at abs (a real path: see realFile), or null to show it in the file manager instead. */
 export function opener(platform, abs) {
   if (PROGRAM.test(abs)) return null;
   const document = DOCUMENT.test(abs);

@@ -8,7 +8,7 @@ import { isMarkdown } from "./lang.js";
 import { Mermaid, cacheKey, themeOf } from "./mermaid.js";
 import { isImage, readImage } from "./photo.js";
 import { writeRemote } from "./remote.js";
-import { opener } from "./open.js";
+import { opener, realFile } from "./open.js";
 import * as fs from "fs/promises";
 import { sh } from "./sh.js";
 import { location, shown, Pace, Watcher, repoOf, repoStatus } from "./follow.js";
@@ -409,9 +409,9 @@ export default class Files extends View {
   }
 
   /** fp: a file (path from the root) in its default program or the text editor (open.js); a program is only shown, never run. Local only. */
-  openOutside(path) {
+  async openOutside(path) {
     if (this.on || !this.root) return;
-    const open = opener(window()?.platform, `${this.root}/${path}`);
+    const abs = await realFile(exec, await sh(null), `${this.root}/${path}`), open = abs && opener(window()?.platform, abs);   // by the type of the file itself, not of a link to it
     if (!open) return this.reveal(path, false);
     exec(...open).catch(() => {});   // explorer exits 1 even when it worked
   }

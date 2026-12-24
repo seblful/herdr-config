@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join, delimiter } from "node:path";
 import { SHELL } from "./lib/herdr.mjs";
 import { writeRemote } from "../home/mods/files-fp/remote.js";
-import { opener } from "../home/mods/files-fp/open.js";
+import { opener, realFile } from "../home/mods/files-fp/open.js";
 
 // The fake hc keeps its arguments, one per line, and what it read, then answers as $FAKE_HC says.
 const FAKE = '#!/bin/sh\nprintf "%s\\n" "$@" > "$OUT.args"\ncat > "$OUT.in"\n[ "$FAKE_HC" = fail ] && { echo "machine_unknown" >&2; exit 1; }\necho "{}"\n';
@@ -72,4 +72,20 @@ test("right-click: a document opens in its default program, a program not at all
   assert.deepEqual(opener("linux", "/r/a.md"), ["xdg-open", ["/r/a.md"]]);
   assert.equal(opener("linux", "/r/x.desktop"), null);
   for (const name of ["setup.exe", "link.lnk"]) assert.equal(opener("windows", `C:/r/${name}`), null);
+});
+
+test("right-click: a link is judged by the file it leads to", async (t) => {
+  const dir = await fs.realpath(await fs.mkdtemp(join(tmpdir(), "files-fp-")));
+  t.after(() => fs.rm(dir, { recursive: true }));
+  const exec = (cmd, args) => new Promise((resolve) => execFile(cmd, args, (err, stdout, stderr) => resolve({ code: err ? 1 : 0, stdout, stderr })));
+  const real = async (name) => (await realFile(exec, SHELL, join(dir, name)))?.replace(/\\/g, "/") ?? null;
+  const at = (name) => join(dir, name).replace(/\\/g, "/");
+  await fs.writeFile(join(dir, "it's ✓ $a.md"), "x"); await fs.writeFile(join(dir, "run.command"), "x"); await fs.mkdir(join(dir, "folder.md"));
+  assert.equal(await real("it's ✓ $a.md"), at("it's ✓ $a.md"));
+  assert.equal(await real("folder.md"), null);
+  assert.equal(await real("gone.md"), null);
+  try { await fs.symlink(join(dir, "run.command"), join(dir, "notes.md"), "file"); }
+  catch (e) { if (e.code === "EPERM") return t.diagnostic("no right to make links here"); throw e; }
+  assert.equal(await real("notes.md"), at("run.command"));
+  assert.deepEqual(opener("macos", await real("notes.md")), ["open", ["-t", at("run.command")]]);
 });
