@@ -8,6 +8,7 @@ import { isMarkdown } from "./lang.js";
 import { Mermaid, cacheKey, themeOf } from "./mermaid.js";
 import { isImage, readImage } from "./photo.js";
 import { writeRemote } from "./remote.js";
+import { opener } from "./open.js";
 import * as fs from "fs/promises";
 import { sh } from "./sh.js";
 import { location, shown, Pace, Watcher, repoOf, repoStatus } from "./follow.js";
@@ -299,7 +300,7 @@ export default class Files extends View {
       out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => { if (!entry.dir) return this.show(path, cx); this.toggle(path, cx); if (this.creating) this.into(path); })   // fp: the new-file box goes there
         .when(!entry.dir && this.drafts.has(draftKey(`${this.root}/${path}`, this.on)), el => el.tooltip("Unsaved changes"))
-        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.reveal(path, entry.dir); })   // fp: in the system file manager
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); entry.dir ? this.reveal(path, true) : this.openOutside(path); })   // fp: a file in its default program, a folder in the system file manager
         .child(entry.dir ? svg(`mods/files-fp/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`mods/files-fp/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
         .child(div().flex_1().min_w(0).truncate().when(Boolean(mark), el => el.text_color(markColor(mark, t))).child(entry.name))   // fp: changed in git
@@ -405,6 +406,14 @@ export default class Files extends View {
     if (p === "windows") { const w = abs.replace(/\//g, "\\"); exec("explorer.exe", dir ? [w] : [`/select,${w}`]).catch(() => {}); }   // explorer exits 1 even when it worked
     else if (p === "macos") exec("open", dir ? [abs] : ["-R", abs]).catch(() => {});
     else exec("xdg-open", [dir ? abs : abs.replace(/\/[^/]*$/, "")]).catch(() => {});
+  }
+
+  /** fp: a file (path from the root) in its default program or the text editor (open.js); a program is only shown, never run. Local only. */
+  openOutside(path) {
+    if (this.on || !this.root) return;
+    const open = opener(window()?.platform, `${this.root}/${path}`);
+    if (!open) return this.reveal(path, false);
+    exec(...open).catch(() => {});   // explorer exits 1 even when it worked
   }
 
   // ——— fp: editing. Text files edit in place, here or on another machine; ctrl-s or Save writes them only

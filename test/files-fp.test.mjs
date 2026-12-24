@@ -1,4 +1,5 @@
-// Tests for saving on another machine (home/mods/files-fp/remote.js), run through a real sh and a fake hc.
+// Tests for saving on another machine (home/mods/files-fp/remote.js), run through a real sh and a fake hc, and for
+// which program a right-click opens a file in (open.js).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -7,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join, delimiter } from "node:path";
 import { SHELL } from "./lib/herdr.mjs";
 import { writeRemote } from "../home/mods/files-fp/remote.js";
+import { opener } from "../home/mods/files-fp/open.js";
 
 // The fake hc keeps its arguments, one per line, and what it read, then answers as $FAKE_HC says.
 const FAKE = '#!/bin/sh\nprintf "%s\\n" "$@" > "$OUT.args"\ncat > "$OUT.in"\n[ "$FAKE_HC" = fail ] && { echo "machine_unknown" >&2; exit 1; }\necho "{}"\n';
@@ -58,4 +60,16 @@ test("remote save: hc's error comes back and the local copy is removed", async (
   await assert.rejects(writeRemote(io, "gone", "/x.txt", "mine", "old\n"), /machine_unknown/);
   assert.deepEqual(await fs.readdir(io.cache), []);
   await fs.rm(dir, { recursive: true });
+});
+
+test("right-click: a document opens in its default program, a program not at all, anything else in the text editor", () => {
+  assert.deepEqual(opener("windows", "C:/my repo/docs/a b.md"), ["explorer.exe", ["C:\\my repo\\docs\\a b.md"]]);
+  for (const name of ["main.js", "run.BAT", "x.py", "setup.sh", "help.chm", "a.application", "a.md.vbs", "a.md.", "Makefile", ".gitignore", "x.unknown"])
+    assert.deepEqual(opener("windows", `C:/r/${name}`), ["notepad.exe", [`C:\\r\\${name}`]]);
+  assert.equal(opener("windows", "C:/r/run.exe,a.md"), null, "explorer would cut the path at the comma");
+  assert.deepEqual(opener("macos", "/r/a.md"), ["open", ["/r/a.md"]]);
+  for (const name of ["x.command", "x.terminal", "tool"]) assert.deepEqual(opener("macos", `/r/${name}`), ["open", ["-t", `/r/${name}`]]);
+  assert.deepEqual(opener("linux", "/r/a.md"), ["xdg-open", ["/r/a.md"]]);
+  assert.equal(opener("linux", "/r/x.desktop"), null);
+  for (const name of ["setup.exe", "link.lnk"]) assert.equal(opener("windows", `C:/r/${name}`), null);
 });
